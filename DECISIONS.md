@@ -886,6 +886,18 @@ wanting to ship there) and not Flatpak (sandboxing would complicate Secret
 Service access and launching `remote-viewer` for F7). `nsis` stops being
 built with them: Windows has no tab bar, so it is not what gets released.
 
+### A Flatpak bundle on the GitHub release (F43, 2026-11-21)
+**Revises "Release format" above: Flatpak is now built, as a `.flatpak`
+file attached to the GitHub release. Not Flathub yet.** Flathub adds its own
+review and sandbox policy (it usually refuses `flatpak-spawn --host`), and
+those rules are not ours to decide on before the bundle works at all. A
+release asset is the same pattern as the AppImage and needs no third party.
+
+The earlier reason against Flatpak was partly wrong. Secret Service works
+from the sandbox over D-Bus with `--talk-name=org.freedesktop.secrets`.
+`remote-viewer` (F7) is still a real problem, and so is the CA trust split
+(F17 Q17.2); both are open questions on F43.
+
 ### Releases on GitHub (2026-10-21)
 Tagged releases on GitHub, built by a workflow on a `v*` tag, published as a
 **draft** so the notes are written before anyone sees it. Not the AUR yet —
@@ -895,6 +907,10 @@ built by hand meanwhile.
 The AppImage is built on **ubuntu-22.04**, not `ubuntu-latest`: an AppImage
 is only as portable as the glibc it was linked against, and building on
 24.04 would make it unrunnable on anything older.
+
+*Changed 2026-12-06 (F44): it is now built on **ubuntu-24.04**, glibc 2.39.
+22.04's bundled WebKitGTK 2.50.4 draws every Admin console one character
+late. See "Linux rendering".*
 
 Written 2026-10-21 and since exercised — `release.yml` has run green three
 times (the `v1.0` tag push, then two dispatches), and `tauri-cli` 2.12.4,
@@ -1616,6 +1632,59 @@ correctly. **This is also what fixed console typing.**
 Escape hatches, because the right path is GPU-specific:
 `PVE_DESK_RENDER=legacy` restores `WEBKIT_DISABLE_DMABUF_RENDERER=1`,
 `PVE_DESK_RENDER=raw` sets nothing.
+
+**The AppImage draws a console one character late; the cause is its bundled
+WebKitGTK 2.50.4 (F44, 2026-12-06).** In every Admin console (node shell and
+LXC console, both xterm.js; VM console, noVNC) each keystroke shows only when
+the next one arrives: type `apt update` and see `apt updat` until Enter.
+noVNC has no xterm.js code, so this is not input handling. Measured on this
+machine (KDE Wayland, NVIDIA RTX 3080 + AMD iGPU), always typing `apt update`
+in a node shell:
+
+| Build | WebKitGTK | GTK | Console |
+| --- | --- | --- | --- |
+| `cargo run --release` | system 2.54.4 | system | correct |
+| AppImage v1.2.1, `PVE_DESK_RENDER=legacy` | bundled 2.50.4 | bundled 3.24.33 | late |
+| AppImage 1.2.4 (CI), default, so `legacy` | bundled 2.50.4 | bundled 3.24.33 | late |
+| AppImage 1.2.4 with `GDK_BACKEND=x11` | bundled 2.50.4 | bundled | late |
+| AppImage 1.2.4 with the system `libwayland-egl` (`LD_PRELOAD`) | bundled | bundled | late |
+| AppImage 1.2.4 with `__NV_DISABLE_EXPLICIT_SYNC=1` | bundled | bundled | late |
+| Bundled WebKitGTK only, everything else from the system | bundled 2.50.4 | system | late |
+| The same, with `WEBKIT_DISABLE_COMPOSITING_MODE=1`, `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1`, `WEBKIT_SKIA_GPU_PAINTING_THREADS=0` or `WEBKIT_FORCE_VBLANK_TIMER=1` | bundled | system | late (each) |
+| **AppImage 1.2.4 built on ubuntu-24.04**, default | bundled 2.52.6 | bundled 3.24.41 | **correct** (node shell) |
+
+The "bundled WebKitGTK only" row is the one that decides it: with the
+system's GTK, glib and input-method files, the bundled WebKitGTK is still
+late, and the system's is not. We do not know which version between 2.50.4
+and 2.54.4 fixed it, nor why.
+
+**The 2026-11-21 table was wrong, and a first fix built on it did nothing.**
+It said the old AppImage was correct with `PVE_DESK_RENDER=legacy` or `raw`
+and late with the default. Repeated on 2026-12-06 the same AppImage with
+`legacy` was late. I don't know why the first result differed. The F44
+change (default to `legacy` when `$APPIMAGE` is set) went in, was built by CI,
+was measured to set the variable, and did not change the console. It is
+reverted. The render path is not the cause. Do not choose a render path
+for this again without a measurement that survives a repeat.
+
+**The fix: build the AppImage on ubuntu-24.04 (Q44.3, 2026-12-06).** Ubuntu's
+own packages are 22.04 = 2.50.4 (the bundled version we measured), 24.04 =
+2.52.6, 26.04 = 2.52.6. A CI build on `ubuntu-24.04` bundles WebKitGTK
+2.52.6 and GTK 3.24.41, and its node shell was correct (hand test, same
+machine). So the fix is somewhere between 2.50.4 and 2.52.6; we do not know
+the exact version. The price is the glibc floor: 2.35 becomes 2.39, so the
+AppImage no longer starts on Ubuntu 22.04 / Linux Mint 21, Debian 12 and
+RHEL 9 and their clones. It starts on Ubuntu 24.04, Debian 13, Fedora 40+ and
+Arch. Chosen by the user over keeping 22.04 with a known issue.
+
+Rejected: building WebKitGTK 2.54 from source on 22.04 (hours of CI per
+update, unknown build dependencies, and a bundled browser engine we would
+have to rebuild for each security advisory); copying the libraries from Arch
+or the Flatpak runtime (needs a far newer glibc than 24.04); an Arch
+container (glibc newer still). The Flatpak (F43) stays wanted: it keeps
+glibc-2.35-era systems working, because the runtime brings its own libraries.
+It carries WebKitGTK 2.54.4 in GNOME 50 and 51, by the runtime recipes, not
+yet checked in an installed runtime.
 
 ### Project-level
 These are in `CLAUDE.md` under **Decisions already made**, not repeated here:

@@ -136,7 +136,8 @@ sha256sum -c pve-desk_1.0.1_amd64.AppImage.sha256
 ./pve-desk_1.0.1_amd64.AppImage
 ```
 
-Built by CI on Ubuntu 22.04, so it expects glibc 2.35 or newer. Be warned that
+Built by CI on Ubuntu 24.04, so it expects glibc 2.39 or newer (Ubuntu 24.04,
+Debian 13, Fedora 40, Arch; not Ubuntu 22.04 or Debian 12). Be warned that
 this is the least proven thing here: the checksum verifies, but the AppImage
 has never been *seen to start* on any machine but the one that built it — the
 machine it is developed on has Rust and glibc 2.44, so it cannot be that test.
