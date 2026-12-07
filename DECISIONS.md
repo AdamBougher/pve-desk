@@ -887,6 +887,10 @@ The AppImage is built on **ubuntu-22.04**, not `ubuntu-latest`: an AppImage
 is only as portable as the glibc it was linked against, and building on
 24.04 would make it unrunnable on anything older.
 
+*Changed 2026-12-06 (F44): it is now built on **ubuntu-24.04**, glibc 2.39.
+22.04's bundled WebKitGTK 2.50.4 draws every Admin console one character
+late. See "Linux rendering".*
+
 Written 2026-10-21 and since exercised — `release.yml` has run green three
 times (the `v1.0` tag push, then two dispatches), and `tauri-cli` 2.12.4,
 `makepkg` and `xprop` are all installed on the dev machine now. The pieces:
@@ -1626,6 +1630,7 @@ in a node shell:
 | AppImage 1.2.4 with `__NV_DISABLE_EXPLICIT_SYNC=1` | bundled | bundled | late |
 | Bundled WebKitGTK only, everything else from the system | bundled 2.50.4 | system | late |
 | The same, with `WEBKIT_DISABLE_COMPOSITING_MODE=1`, `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1`, `WEBKIT_SKIA_GPU_PAINTING_THREADS=0` or `WEBKIT_FORCE_VBLANK_TIMER=1` | bundled | system | late (each) |
+| **AppImage 1.2.4 built on ubuntu-24.04**, default | bundled 2.52.6 | bundled 3.24.41 | **correct** (node shell) |
 
 The "bundled WebKitGTK only" row is the one that decides it: with the
 system's GTK, glib and input-method files, the bundled WebKitGTK is still
@@ -1641,15 +1646,24 @@ was measured to set the variable, and did not change the console. It is
 reverted. The render path is not the cause. Do not choose a render path
 for this again without a measurement that survives a repeat.
 
-**Decision (Q44.3, 2026-12-06): a known issue for now.** The AppImage keeps
-building as it is (ubuntu-22.04, WebKitGTK 2.50.4), and the README says its
-consoles are late and sends AppImage users to the Arch package. Rejected for
-now: building the AppImage in an Arch container (WebKitGTK 2.54.x, but it then
-needs Arch's glibc, so it fails on older distros, which is why DECISIONS.md
-chose ubuntu-22.04); and hunting for the fixing WebKitGTK version by testing
-old Arch packages by hand (it may turn out that no runner has it). The way
-forward is a newer WebKitGTK from outside the AppImage: the Flatpak (F43).
-Whether the GNOME runtime's WebKitGTK is new enough is not checked.
+**The fix: build the AppImage on ubuntu-24.04 (Q44.3, 2026-12-06).** Ubuntu's
+own packages are 22.04 = 2.50.4 (the bundled version we measured), 24.04 =
+2.52.6, 26.04 = 2.52.6. A CI build on `ubuntu-24.04` bundles WebKitGTK
+2.52.6 and GTK 3.24.41, and its node shell was correct (hand test, same
+machine). So the fix is somewhere between 2.50.4 and 2.52.6; we do not know
+the exact version. The price is the glibc floor: 2.35 becomes 2.39, so the
+AppImage no longer starts on Ubuntu 22.04 / Linux Mint 21, Debian 12 and
+RHEL 9 and their clones. It starts on Ubuntu 24.04, Debian 13, Fedora 40+ and
+Arch. Chosen by the user over keeping 22.04 with a known issue.
+
+Rejected: building WebKitGTK 2.54 from source on 22.04 (hours of CI per
+update, unknown build dependencies, and a bundled browser engine we would
+have to rebuild for each security advisory); copying the libraries from Arch
+or the Flatpak runtime (needs a far newer glibc than 24.04); an Arch
+container (glibc newer still). The Flatpak (F43) stays wanted: it keeps
+glibc-2.35-era systems working, because the runtime brings its own libraries.
+It carries WebKitGTK 2.54.4 in GNOME 50 and 51, by the runtime recipes, not
+yet checked in an installed runtime.
 
 ### Project-level
 These are in `CLAUDE.md` under **Decisions already made**, not repeated here:
