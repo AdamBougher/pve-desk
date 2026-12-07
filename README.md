@@ -143,6 +143,13 @@ machine it is developed on has Rust and glibc 2.44, so it cannot be that test.
 The Arch package below is the path that gets installed and run. If the
 AppImage misbehaves on your distro, please open an issue.
 
+**Known issue:** in the AppImage, the Admin consoles (node shell, container
+console, VM console) show each key one character late: you see `apt updat`
+until you press Enter. The cause is the WebKitGTK inside the AppImage
+(2.50.4). A build that uses the system's WebKitGTK (2.54.4) was correct in
+testing, which is what the Arch package uses. No setting we tried fixes it.
+Use the Arch package until this is solved (issue F44).
+
 If your desktop offered to add pve-desk to your menu, the entry it wrote is
 named after the AppImage file, version and all — so after upgrading you can be
 left with an old one pointing at an AppImage you've deleted, showing an old

@@ -1608,34 +1608,48 @@ Escape hatches, because the right path is GPU-specific:
 `PVE_DESK_RENDER=legacy` restores `WEBKIT_DISABLE_DMABUF_RENDERER=1`,
 `PVE_DESK_RENDER=raw` sets nothing.
 
-**The AppImage's WebKitGTK draws one frame late with the default (F44,
-2026-11-21).** The AppImage carries its own `libwebkit2gtk-4.1` from the
-ubuntu-22.04 build, not the system's. With the default `FORCE_SHM`, every
-Admin console (node shell and LXC console, both xterm.js; VM console, noVNC)
-shows each keystroke only when the next one arrives: type `apt update` and
-see `apt updat` until Enter. noVNC has no xterm.js code, so this is the
-present path, not input. Measured on this machine (KDE Wayland, NVIDIA RTX
-3080 + AMD iGPU, system WebKitGTK 2.54.3):
+**The AppImage draws a console one character late; the cause is its bundled
+WebKitGTK 2.50.4 (F44, 2026-12-06).** In every Admin console (node shell and
+LXC console, both xterm.js; VM console, noVNC) each keystroke shows only when
+the next one arrives: type `apt update` and see `apt updat` until Enter.
+noVNC has no xterm.js code, so this is not input handling. Measured on this
+machine (KDE Wayland, NVIDIA RTX 3080 + AMD iGPU), always typing `apt update`
+in a node shell:
 
-| Build | WebKitGTK | Render | Console |
+| Build | WebKitGTK | GTK | Console |
 | --- | --- | --- | --- |
-| AppImage | bundled | default (`FORCE_SHM`) | one character late |
-| AppImage | bundled | `legacy` | correct |
-| AppImage | bundled | `raw` | correct |
-| `cargo run --release` | system 2.54.3 | default (`FORCE_SHM`) | correct |
+| `cargo run --release` | system 2.54.4 | system | correct |
+| AppImage v1.2.1, `PVE_DESK_RENDER=legacy` | bundled 2.50.4 | bundled 3.24.33 | late |
+| AppImage 1.2.4 (CI), default, so `legacy` | bundled 2.50.4 | bundled 3.24.33 | late |
+| AppImage 1.2.4 with `GDK_BACKEND=x11` | bundled 2.50.4 | bundled | late |
+| AppImage 1.2.4 with the system `libwayland-egl` (`LD_PRELOAD`) | bundled | bundled | late |
+| AppImage 1.2.4 with `__NV_DISABLE_EXPLICIT_SYNC=1` | bundled | bundled | late |
+| Bundled WebKitGTK only, everything else from the system | bundled 2.50.4 | system | late |
+| The same, with `WEBKIT_DISABLE_COMPOSITING_MODE=1`, `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1`, `WEBKIT_SKIA_GPU_PAINTING_THREADS=0` or `WEBKIT_FORCE_VBLANK_TIMER=1` | bundled | system | late (each) |
 
-So `FORCE_SHM` is right for the system WebKitGTK and wrong for the bundled
-one.
+The "bundled WebKitGTK only" row is the one that decides it: with the
+system's GTK, glib and input-method files, the bundled WebKitGTK is still
+late, and the system's is not. We do not know which version between 2.50.4
+and 2.54.4 fixed it, nor why.
 
-**Decision (Q44.1): the AppImage defaults to `legacy`.** When `$APPIMAGE` is
-set (the AppImage runtime sets it) and `PVE_DESK_RENDER` is not, the app sets
-`WEBKIT_DISABLE_DMABUF_RENDERER=1`. The Arch package and dev builds keep
-`FORCE_SHM`. An explicit `PVE_DESK_RENDER` value wins everywhere. Reasons:
-`legacy` was measured correct in the AppImage, and it avoids the GBM path
-that crashes on NVIDIA. Rejected: `raw` for the AppImage (that crash), and
-choosing by WebKitGTK version (we do not know the threshold, and found no
-version string in the bundled library). Cost, not measured: with the dmabuf
-renderer off, the AppImage may scroll or animate slower on other GPUs.
+**The 2026-11-21 table was wrong, and a first fix built on it did nothing.**
+It said the old AppImage was correct with `PVE_DESK_RENDER=legacy` or `raw`
+and late with the default. Repeated on 2026-12-06 the same AppImage with
+`legacy` was late. I don't know why the first result differed. The F44
+change (default to `legacy` when `$APPIMAGE` is set) went in, was built by CI,
+was measured to set the variable, and did not change the console. It is
+reverted. The render path is not the cause. Do not choose a render path
+for this again without a measurement that survives a repeat.
+
+**Decision (Q44.3, 2026-12-06): a known issue for now.** The AppImage keeps
+building as it is (ubuntu-22.04, WebKitGTK 2.50.4), and the README says its
+consoles are late and sends AppImage users to the Arch package. Rejected for
+now: building the AppImage in an Arch container (WebKitGTK 2.54.x, but it then
+needs Arch's glibc, so it fails on older distros, which is why DECISIONS.md
+chose ubuntu-22.04); and hunting for the fixing WebKitGTK version by testing
+old Arch packages by hand (it may turn out that no runner has it). The way
+forward is a newer WebKitGTK from outside the AppImage: the Flatpak (F43).
+Whether the GNOME runtime's WebKitGTK is new enough is not checked.
 
 ### Project-level
 These are in `CLAUDE.md` under **Decisions already made**, not repeated here:
