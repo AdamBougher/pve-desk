@@ -143,33 +143,6 @@ impl Platform for Linux {
     }
 }
 
-/// Which WebKitGTK rendering path to use.
-#[derive(Debug, PartialEq, Eq)]
-enum RenderPath {
-    /// WebKit's stock behaviour: set nothing.
-    Raw,
-    /// `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
-    Legacy,
-    /// `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`.
-    ForceShm,
-}
-
-/// The rule for `apply_linux_webkit_workarounds`, without the environment.
-///
-/// `render` is `PVE_DESK_RENDER`. An explicit `raw` or `legacy` always wins.
-/// Anything else takes the default, which is `ForceShm` — except in the
-/// AppImage, whose bundled WebKitGTK draws a console one character late with
-/// `ForceShm`, so there the default is `Legacy` (F44, DECISIONS.md "Linux
-/// rendering").
-fn render_path(render: Option<&str>, appimage: bool) -> RenderPath {
-    match render {
-        Some("raw") => RenderPath::Raw,
-        Some("legacy") => RenderPath::Legacy,
-        _ if appimage => RenderPath::Legacy,
-        _ => RenderPath::ForceShm,
-    }
-}
-
 /// Pick a WebKitGTK rendering path that works on this machine.
 ///
 /// WebKit's dmabuf renderer allocates GBM buffers, which fails on the NVIDIA
@@ -179,22 +152,25 @@ fn render_path(render: Option<&str>, appimage: bool) -> RenderPath {
 /// Default is `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`: the dmabuf renderer and
 /// accelerated compositing stay on, but buffers go through shared memory
 /// instead of GBM. Verified on this machine to start cleanly on Wayland with
-/// no errors and render correctly. In the AppImage (`$APPIMAGE` is set) the
-/// default is `legacy` instead; see `render_path`.
+/// no errors and render correctly.
 ///
-/// `PVE_DESK_RENDER` overrides it:
-///   - `legacy` — disable the dmabuf renderer entirely
+/// `PVE_DESK_RENDER` overrides it while the console-smoothness problem is
+/// being chased:
+///   - `legacy` — disable the dmabuf renderer entirely (the previous default)
 ///   - `raw`    — set nothing; WebKit's stock behaviour, crashes on NVIDIA
 fn apply_linux_webkit_workarounds() {
-    let render = std::env::var("PVE_DESK_RENDER").ok();
-    let appimage = std::env::var_os("APPIMAGE").is_some();
-    let var = match render_path(render.as_deref(), appimage) {
-        RenderPath::Raw => return,
-        RenderPath::Legacy => "WEBKIT_DISABLE_DMABUF_RENDERER",
-        RenderPath::ForceShm => "WEBKIT_DMABUF_RENDERER_FORCE_SHM",
-    };
-    if std::env::var_os(var).is_none() {
-        std::env::set_var(var, "1");
+    match std::env::var("PVE_DESK_RENDER").as_deref() {
+        Ok("raw") => {}
+        Ok("legacy") => {
+            if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            }
+        }
+        _ => {
+            if std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none() {
+                std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+            }
+        }
     }
 }
 
@@ -504,7 +480,7 @@ fn pin_fingerprint(entry: &str, seen: &str) -> Result<Pinned> {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_path, Linux, Platform, RenderPath};
+    use super::{Linux, Platform};
 
     /// The point of the `.vv` handling: the file holding the ticket is never
     /// readable by anyone else, including for the instant between creating it
@@ -527,33 +503,5 @@ mod tests {
         assert!(Linux::create_private(&path).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn system_webkit_defaults_to_force_shm() {
-        assert_eq!(render_path(None, false), RenderPath::ForceShm);
-    }
-
-    #[test]
-    fn appimage_defaults_to_legacy() {
-        assert_eq!(render_path(None, true), RenderPath::Legacy);
-    }
-
-    #[test]
-    fn an_explicit_value_wins_in_the_appimage() {
-        assert_eq!(render_path(Some("raw"), true), RenderPath::Raw);
-        assert_eq!(render_path(Some("legacy"), true), RenderPath::Legacy);
-    }
-
-    #[test]
-    fn an_explicit_value_wins_outside_the_appimage() {
-        assert_eq!(render_path(Some("raw"), false), RenderPath::Raw);
-        assert_eq!(render_path(Some("legacy"), false), RenderPath::Legacy);
-    }
-
-    #[test]
-    fn an_unknown_value_takes_the_default() {
-        assert_eq!(render_path(Some("fast"), false), RenderPath::ForceShm);
-        assert_eq!(render_path(Some("fast"), true), RenderPath::Legacy);
     }
 }
