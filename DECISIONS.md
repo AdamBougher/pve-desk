@@ -865,6 +865,18 @@ wanting to ship there) and not Flatpak (sandboxing would complicate Secret
 Service access and launching `remote-viewer` for F7). `nsis` stops being
 built with them: Windows has no tab bar, so it is not what gets released.
 
+### A Flatpak bundle on the GitHub release (F43, 2026-11-21)
+**Revises "Release format" above: Flatpak is now built, as a `.flatpak`
+file attached to the GitHub release. Not Flathub yet.** Flathub adds its own
+review and sandbox policy (it usually refuses `flatpak-spawn --host`), and
+those rules are not ours to decide on before the bundle works at all. A
+release asset is the same pattern as the AppImage and needs no third party.
+
+The earlier reason against Flatpak was partly wrong. Secret Service works
+from the sandbox over D-Bus with `--talk-name=org.freedesktop.secrets`.
+`remote-viewer` (F7) is still a real problem, and so is the CA trust split
+(F17 Q17.2); both are open questions on F43.
+
 ### Releases on GitHub (2026-10-21)
 Tagged releases on GitHub, built by a workflow on a `v*` tag, published as a
 **draft** so the notes are written before anyone sees it. Not the AUR yet —
@@ -1595,6 +1607,35 @@ correctly. **This is also what fixed console typing.**
 Escape hatches, because the right path is GPU-specific:
 `PVE_DESK_RENDER=legacy` restores `WEBKIT_DISABLE_DMABUF_RENDERER=1`,
 `PVE_DESK_RENDER=raw` sets nothing.
+
+**The AppImage's WebKitGTK draws one frame late with the default (F44,
+2026-11-21).** The AppImage carries its own `libwebkit2gtk-4.1` from the
+ubuntu-22.04 build, not the system's. With the default `FORCE_SHM`, every
+Admin console (node shell and LXC console, both xterm.js; VM console, noVNC)
+shows each keystroke only when the next one arrives: type `apt update` and
+see `apt updat` until Enter. noVNC has no xterm.js code, so this is the
+present path, not input. Measured on this machine (KDE Wayland, NVIDIA RTX
+3080 + AMD iGPU, system WebKitGTK 2.54.3):
+
+| Build | WebKitGTK | Render | Console |
+| --- | --- | --- | --- |
+| AppImage | bundled | default (`FORCE_SHM`) | one character late |
+| AppImage | bundled | `legacy` | correct |
+| AppImage | bundled | `raw` | correct |
+| `cargo run --release` | system 2.54.3 | default (`FORCE_SHM`) | correct |
+
+So `FORCE_SHM` is right for the system WebKitGTK and wrong for the bundled
+one.
+
+**Decision (Q44.1): the AppImage defaults to `legacy`.** When `$APPIMAGE` is
+set (the AppImage runtime sets it) and `PVE_DESK_RENDER` is not, the app sets
+`WEBKIT_DISABLE_DMABUF_RENDERER=1`. The Arch package and dev builds keep
+`FORCE_SHM`. An explicit `PVE_DESK_RENDER` value wins everywhere. Reasons:
+`legacy` was measured correct in the AppImage, and it avoids the GBM path
+that crashes on NVIDIA. Rejected: `raw` for the AppImage (that crash), and
+choosing by WebKitGTK version (we do not know the threshold, and found no
+version string in the bundled library). Cost, not measured: with the dmabuf
+renderer off, the AppImage may scroll or animate slower on other GPUs.
 
 ### Project-level
 These are in `CLAUDE.md` under **Decisions already made**, not repeated here:

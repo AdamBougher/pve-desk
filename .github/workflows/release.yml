@@ -22,10 +22,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Must match the tauri version pinned in src-tauri/Cargo.lock. Upstream
-  # ships a prebuilt CLI for this exact tag; building it from source cost
-  # ~6.5 minutes of every release run.
-  TAURI_CLI_VERSION: 2.12.4
+  # The CLI released together with the tauri crate in src-tauri/Cargo.lock.
+  # The two are numbered separately: tauri-cli 2.12.6 shipped with tauri
+  # 2.12.7 (2026-11-18), so match by release date on tauri-apps/tauri, not by
+  # number. Upstream ships a prebuilt CLI for each tag; building it from
+  # source cost ~6.5 minutes of every release run.
+  TAURI_CLI_VERSION: 2.12.6
 
 jobs:
   appimage:
@@ -107,6 +109,20 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
         run: cargo tauri build --bundles appimage -- --locked
+
+      # A manual run publishes nothing, so without this the bundle it built
+      # is thrown away and nobody can start it to check it (F44 needed the
+      # CI-built AppImage: the bug is in its bundled WebKitGTK, which a
+      # local build does not reproduce). Not on a tag: the draft release
+      # holds the file there.
+      - name: Keep the AppImage from a manual run
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: appimage-${{ github.sha }}
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Publish draft release
         # Tags only. A branch dispatch has proved the build by this point,
