@@ -34,7 +34,7 @@ jobs:
     # Deliberately not ubuntu-latest. An AppImage is only as portable as the
     # glibc it was linked against, so it is built on the oldest runner that
     # still carries webkit2gtk 4.1.
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04  # EXPERIMENT (F44): WebKitGTK 2.52.6; revert unless it fixes the console
 
     steps:
       - uses: actions/checkout@v5
@@ -88,10 +88,10 @@ jobs:
             ~/.cargo/git/db
             ~/.rustup
             src-tauri/target
-          key: release-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
+          key: release-u2404-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            release-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}-
-            release-cargo-
+            release-u2404-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            release-u2404-cargo-
 
       # Prebuilt, from tauri's own release — not a third-party action, and
       # pinned to the version above rather than whatever "^2" resolves to.
