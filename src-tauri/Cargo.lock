@@ -3063,7 +3063,7 @@ dependencies = [
 
 [[package]]
 name = "pve-desk"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "dirs 6.0.0",
  "gtk",
