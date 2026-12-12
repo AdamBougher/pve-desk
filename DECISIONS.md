@@ -1713,8 +1713,36 @@ needs a reason on screen, not only a timeout.
 Rejected: only shortening the one-shot retry (3 s, 6 s, 10 s). The row gives
 no sign that the click was taken.
 
-Open, in the issue: how long the fast poll runs (Q37.1), whether it pauses
-with F23's focus rule (Q37.2), and the wording of the pending labels (Q37.3).
+**Q37.1: the fast poll runs for 2 minutes at most per action.** That is long
+enough for most guest operating systems to shut down cleanly, at about 40
+reads of the guest list. Rejected: 60 s, which is F31's old limit for Start,
+because a slow Windows shutdown takes longer and its row would go back to
+`running` while the guest is still going down. Rejected: a limit per action,
+because it gives more numbers to maintain for a small gain. F31's 60 s limit
+for Start becomes this 2-minute limit, so there is one rule for every action.
+
+**Q37.2: the fast poll pauses under F23's rule**, the same as the 30 s poll:
+a live session, Home visible, the window focused. Nobody watches, so nothing
+is read. The limit counts in wall time, not in reads. When the window is
+focused again, `syncPolling()` reads the list at once, so a row whose limit
+passed while it was hidden shows its real status at once. Rejected: a fast
+poll that ignores focus. It keeps the status line current while you look
+elsewhere, but it is the polling that F23 removed.
+
+**Q37.3: every pending action shows F31's amber light.** The title and the
+accessible name name the action: "Starting…", "Shutting down…" or
+"Stopping…". The issue was written before F31 and said "the status cell
+reads", but F31 made the status cell a light only, with its word in the title
+(Q31.3). Rejected: a visible word next to the light, because it is the only
+time the cell holds text and the column width changes. Rejected: one shared
+word ("Working…"), because then a pending Shutdown and a pending Stop look the
+same.
+
+**Verified 2026-12-12 on a live node:** Shutdown and Stop to `stopped`, and
+Start to `running`, each with the amber light and the status line. The
+2-minute limit, the pause under F23 and a rejected request were tested only
+in `driver.mjs`. They are in #30. The fast poll also replaces the fixed read
+at +3 s, so #30's "second read after a power action is late enough" is gone.
 
 ---
 

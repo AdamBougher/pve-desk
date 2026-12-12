@@ -49,8 +49,8 @@ Windows and wanted the same experience on Linux, so I built one.
   the result — switched away to Admin, the window unfocused, or minimised —
   and catches up at once when Home is back in front and focused.
 - **Status is a light.** A green circle is running, a red square is
-  stopped, and an amber triangle is a Start this app sent that the node has
-  not yet reported as running. Any other status is a grey ring. Each status
+  stopped, and an amber triangle is a power action this app sent that the
+  node has not finished yet. Any other status is a grey ring. Each status
   has its own shape, so it does not depend on telling red from green; hover a
   light for the word.
 - **Power actions on each row.** Start a stopped guest, Shutdown or force-Stop
@@ -59,6 +59,12 @@ Windows and wanted the same experience on Linux, so I built one.
   Start on something already running. Reboot, and anything beyond those three,
   stays in the admin panel — the allow-list in the Rust side refuses the rest.
   Needs `VM.PowerMgmt` on the account.
+- **A power action shows its progress.** After a click, the row's light is
+  amber ("Starting…", "Shutting down…" or "Stopping…" on hover) and its
+  buttons are disabled. The list is read every 3 s until the guest reaches
+  the new status, for 2 minutes at most; the status line then says it is
+  stopped or running, or that it did not change. The fast poll pauses with
+  the 30 s poll when nobody watches.
 - **Certificate verification that survives renewal.** The node must either
   validate against your OS trust store *or* match the SHA-256 fingerprint you
   confirmed when you first set the connection up. So a real certificate

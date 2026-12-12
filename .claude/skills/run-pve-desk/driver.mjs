@@ -146,7 +146,7 @@ const __realSetInterval = window.setInterval.bind(window);
 const __realClearInterval = window.clearInterval.bind(window);
 window.setInterval = (fn, ms) => {
   const id = __realSetInterval(fn, ms);
-  window.__TIMERS.push({ op: "start", id });
+  window.__TIMERS.push({ op: "start", id, ms });
   return id;
 };
 window.clearInterval = (id) => {
@@ -842,11 +842,57 @@ async function smoke() {
     !JSON.stringify(pa.args).includes("/api2/"),
   );
 
-  console.log("status light (F31)");
+  console.log("a power action shows its progress (F37)");
   const rowOf = (vmid) => `[...document.querySelectorAll("#guests tr:not(.detail)")]
       .find(r=>r.cells[1].textContent.trim()==="${vmid}")`;
   const lightOf = async (vmid) => exec(`var l=${rowOf(vmid)}.querySelector(".light");
       return [l.className, l.title, l.getAttribute("aria-label"), l.getAttribute("role")].join("|")`);
+  const buttonsOf = async (vmid) => exec(`return [...${rowOf(vmid)}.querySelectorAll("td.actions button")]
+      .map(b=>b.textContent+(b.disabled?":off":":on")).join(",")`);
+  const setStatus = (vmid, st) => exec(
+    `window.__RESPONSES.list_guests.find(g=>g.vmid===arguments[0]).status=arguments[1]; return true`, [vmid, st]);
+  const fastPollStarted = async () => exec(`return window.__TIMERS.some(t=>t.op==="start"&&t.ms===3000)`);
+  const slowPollStarted = async () => exec(`return window.__TIMERS.some(t=>t.op==="start"&&t.ms===30000)`);
+  // The forced stop above was sent; the stubbed node still reports running.
+  await waitUntil(async () => (await lightOf(100)).includes("light-pending"), "100 pending");
+  check("a stop in flight is amber, titled Stopping…", (await lightOf(100)) === "light light-pending|Stopping…|Stopping…|img", await lightOf(100));
+  check("its power buttons are disabled", (await buttonsOf(100)) === "Shutdown:off,Stop:off", await buttonsOf(100));
+  check("no other row changes", (await lightOf(101)).startsWith("light light-stopped") && (await buttonsOf(101)) === "Start:on", await buttonsOf(101));
+  await waitUntil(fastPollStarted, "fast poll");
+  check("a pending guest polls every 3 s", await fastPollStarted());
+  await exec(`window.__TIMERS = []; return true`);
+  await setStatus(100, "stopped");
+  // No click on Refresh: the fast poll alone must find it.
+  await waitUntil(async () => (await lightOf(100)).includes("light-stopped"), "poll finds 100 stopped");
+  check("the row shows stopped and its Start button", (await buttonsOf(100)) === "Start:on", await buttonsOf(100));
+  check("the status line says the guest is stopped", (await text("#status")).includes("truenas (100) is stopped."), await text("#status"));
+  await waitUntil(slowPollStarted, "slow poll again");
+  check("the poll is back to 30 s once nothing is pending", await slowPollStarted());
+  await setStatus(100, "running");
+  await click("#refresh");
+  await waitUntil(async () => (await buttonsOf(100)) === "Shutdown:on,Stop:on", "100 running again");
+  await exec(`${rowOf(100)}.querySelector("td.actions button").click(); return true`);
+  await waitUntil(async () => (await lightOf(100)).includes("light-pending"), "shutdown pending");
+  check("a shutdown in flight is titled Shutting down…", (await lightOf(100)) === "light light-pending|Shutting down…|Shutting down…|img", await lightOf(100));
+  // Q37.2: the fast poll pauses with F23's rule.
+  await exec(`window.__TIMERS = []; return true`);
+  await emit("window-focus", false);
+  check("the fast poll stops when the window loses focus", await exec(`return window.__TIMERS.some(t=>t.op==="stop")`));
+  const whileAway = (await calls()).filter((c) => c.cmd === "list_guests").length;
+  await new Promise((r) => setTimeout(r, 3500));
+  check("nothing is read while nobody watches", (await calls()).filter((c) => c.cmd === "list_guests").length === whileAway);
+  await exec(`window.__TIMERS = []; return true`);
+  await emit("window-focus", true);
+  check("focus back reads at once", (await calls()).filter((c) => c.cmd === "list_guests").length === whileAway + 1);
+  check("and resumes the fast poll", await fastPollStarted());
+  // Q37.1: a guest that ignores Shutdown. Move the limit into the past.
+  await exec(`pending.get(100).until = Date.now() - 1; return true`);
+  await click("#refresh");
+  await waitUntil(async () => !(await lightOf(100)).includes("light-pending"), "limit passes");
+  check("after the limit the row shows its real status", (await lightOf(100)).startsWith("light light-running") && (await buttonsOf(100)) === "Shutdown:on,Stop:on", await buttonsOf(100));
+  check("the status line says it did not change", (await text("#status")).includes("truenas (100) did not change"), await text("#status"));
+
+  console.log("status light (F31)");
   check("running is a green circle with its word", (await lightOf(100)) === "light light-running|Running|Running|img", await lightOf(100));
   check("stopped is a red square with its word", (await lightOf(101)) === "light light-stopped|Stopped|Stopped|img", await lightOf(101));
   check("another status is a grey ring with the server's word", (await lightOf(102)) === "light light-other|paused|paused|img", await lightOf(102));
@@ -862,7 +908,7 @@ async function smoke() {
   );
   await click("#refresh");
   await waitUntil(async () => (await text("#status")).includes("Updated"), "refresh");
-  check("a start in flight is an amber triangle", (await lightOf(101)) === "light light-starting|Starting|Starting|img", await lightOf(101));
+  check("a start in flight is an amber triangle", (await lightOf(101)) === "light light-pending|Starting…|Starting…|img", await lightOf(101));
   check(
     "the status filter still reads the node's status",
     (await exec(`var s=document.querySelector("#status-filter"); s.value="stopped";
@@ -877,12 +923,12 @@ async function smoke() {
   await click("#refresh");
   await waitUntil(async () => (await lightOf(101)).includes("light-stopped"), "docker stopped again");
   check("a later stop is red again, not amber", (await lightOf(101)).startsWith("light light-stopped"));
-  // The 60 s limit, without waiting 60 s: move the deadline into the past.
+  // The 2-minute limit (F37 Q37.1), without waiting: move it into the past.
   await exec(`${rowOf(103)}.querySelector("td.actions button").click(); return true`);
-  await waitUntil(async () => (await lightOf(103)).includes("light-starting"), "103 amber");
-  await exec(`starting.set(103, Date.now() - 1); return true`);
+  await waitUntil(async () => (await lightOf(103)).includes("light-pending"), "103 amber");
+  await exec(`pending.get(103).until = Date.now() - 1; return true`);
   await click("#refresh");
-  await waitUntil(async () => !(await lightOf(103)).includes("light-starting"), "amber expires");
+  await waitUntil(async () => !(await lightOf(103)).includes("light-pending"), "amber expires");
   check("amber ends after its limit", (await lightOf(103)).startsWith("light light-stopped"), await lightOf(103));
   await exec(`window.__FAIL.power_action = "refused"; return true`);
   await exec(`${rowOf(103)}.querySelector("td.actions button").click(); return true`);
@@ -892,6 +938,9 @@ async function smoke() {
   );
   await waitUntil(async () => (await text("#status")).includes("Updated"), "refresh after the refusal");
   check("a refused start is not amber", (await lightOf(103)).startsWith("light light-stopped"), await lightOf(103));
+  check("a refused start leaves its button enabled", (await buttonsOf(103)) === "Start:on", await buttonsOf(103));
+  check("a refused start leaves nothing pending", (await exec(`return pending.size`)) === 0);
+  check("a hostile name through the pending state stays text", (await exec(`return window.__XSS === undefined && !document.querySelector("#status img")`)) === true);
   await exec(`delete window.__FAIL.power_action; return true`);
 
   console.log("poll pause/resume (F23)");

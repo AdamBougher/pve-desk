@@ -58,6 +58,9 @@ function clearGuests() {
   // F11: pins belong to the connection, so they go with its session.
   pins.clear();
   busy.clear();
+  // F37: a pending action belongs to the session that sent it. A vmid can
+  // mean another guest on the next connection.
+  pending.clear();
   rowsByKey.clear();
   $("guests").replaceChildren();
   $("search").value = "";
@@ -294,12 +297,27 @@ async function startSession() {
 // failing every 30s and cycling a status message for nothing. $("main")'s
 // hidden state is the same signal startSession()/clearGuests() already use
 // for "a session is live, showing Home's data" — not new state, just read.
+//
+// F37: the rate is 3 s while any guest has a pending action and 30 s
+// otherwise. Q37.2: the fast poll obeys the same three conditions. A change of
+// rate restarts the interval without an extra read, because the caller has
+// just read (power(), refresh()).
+const POLL_MS = 30_000; // Q5.1: 30s, as cv4pve uses
+const FAST_POLL_MS = 3_000;
+let refreshEvery = 0;
+
 function syncPolling() {
   if (!$("main").hidden && onHomeTab && windowFocused) {
+    const every = pending.size ? FAST_POLL_MS : POLL_MS;
     if (!refreshTimer) {
       refresh(); // Q23.2: catch up at once, matching the stale-tab scenario.
-      refreshTimer = setInterval(refresh, 30_000); // Q5.1: 30s, as cv4pve uses
+    } else if (every !== refreshEvery) {
+      clearInterval(refreshTimer);
+    } else {
+      return;
     }
+    refreshTimer = setInterval(refresh, every);
+    refreshEvery = every;
   } else if (refreshTimer) {
     clearInterval(refreshTimer);
     refreshTimer = null;
@@ -583,26 +601,59 @@ const POWER_BUTTONS = {
 // disabled across a refresh without this living in the guest payload itself.
 const busy = new Set();
 
-// ---- F31: the status light ----
+// A row's buttons are disabled while its request is in flight (busy) and, F37,
+// while its action is pending, so a second click cannot follow the first.
+const isWorking = (g) => busy.has(guestKey(g)) || pendingFor(g) !== null;
+
+// ---- F31 + F37: the status light and the pending state ----
 //
-// Q31.1: the node has no "starting" status, so amber is this app's own
-// knowledge: a Start it sent, keyed by vmid, with the time after which it is
-// no longer believed. Checked when a row is drawn, so there is no timer.
-const STARTING_FOR_MS = 60_000;
-const starting = new Map();
+// Q31.1/Q37.0: the node has no "starting" or "shutting down" status, so a
+// pending action is this app's own knowledge: an action it sent, keyed by
+// vmid, with the status that ends it and the time after which it is no
+// longer believed. Q37.1: 2 minutes for every action.
+const PENDING_FOR_MS = 120_000;
+// Q37.3: one word per action, in the light's title and accessible name.
+const PENDING = {
+  start: { want: "running", label: "Starting…" },
+  shutdown: { want: "stopped", label: "Shutting down…" },
+  stop: { want: "stopped", label: "Stopping…" },
+};
+const pending = new Map();
+
+// The pending action for a guest, or null when there is none or it is over.
+// Pure: refresh() is what removes finished ones and says so (settlePending).
+function pendingFor(g) {
+  const p = pending.get(g.vmid);
+  if (!p || g.status === p.want || Date.now() >= p.until) return null;
+  return p;
+}
+
+// Called by refresh() after each read. Removes every pending action that
+// reached its status or passed its limit, and returns what the status line
+// should say about them, or null.
+function settlePending() {
+  const notes = [];
+  for (const [vmid, p] of pending) {
+    const g = guests.find((x) => x.vmid === vmid);
+    if (!g) {
+      pending.delete(vmid);
+    } else if (g.status === p.want) {
+      pending.delete(vmid);
+      notes.push(`${guestLabel(g)} is ${g.status}.`);
+    } else if (Date.now() >= p.until) {
+      pending.delete(vmid);
+      notes.push(`${guestLabel(g)} did not change: it is still ${g.status}.`);
+    }
+  }
+  return notes.length ? notes.join(" ") : null;
+}
 
 // What the light shows for a guest. Q31.2/Q31.3: a shape and colour per
 // status, and the word only in the title and accessible name. Any status
 // that is not running or stopped is a grey ring carrying the server's word.
 function lightFor(g) {
-  const until = starting.get(g.vmid);
-  if (until !== undefined) {
-    if (g.status === "stopped" && Date.now() < until) {
-      return { kind: "starting", label: "Starting" };
-    }
-    // Reported running, or no longer believed: amber is over either way.
-    starting.delete(g.vmid);
-  }
+  const p = pendingFor(g);
+  if (p) return { kind: "pending", label: p.label };
   if (g.status === "running") return { kind: "running", label: "Running" };
   if (g.status === "stopped") return { kind: "stopped", label: "Stopped" };
   return { kind: "other", label: g.status || "Unknown" };
@@ -642,8 +693,12 @@ async function power(g, action, label) {
   }
 
   busy.add(guestKey(g));
-  // F31 Q31.1: amber from now until a read reports it running.
-  if (action === "start") starting.set(g.vmid, Date.now() + STARTING_FOR_MS);
+  // F37: amber from now until a read reports the target status. Object.hasOwn
+  // for the same reason as in fillPowerCell(); the three keys match
+  // POWER_BUTTONS, so every button finds its entry.
+  if (Object.hasOwn(PENDING, action)) {
+    pending.set(g.vmid, { ...PENDING[action], until: Date.now() + PENDING_FOR_MS });
+  }
   syncRows();
   status(`${label} ${guestLabel(g)}…`);
   try {
@@ -655,8 +710,8 @@ async function power(g, action, label) {
     });
     status(`${label} requested for ${guestLabel(g)}.`);
   } catch (err) {
-    // The node refused it, so nothing is coming up.
-    starting.delete(g.vmid);
+    // The node refused it, so nothing is going to change.
+    pending.delete(g.vmid);
     status(`${label} failed for ${guestLabel(g)}: ${err}`);
   } finally {
     busy.delete(guestKey(g));
@@ -665,10 +720,10 @@ async function power(g, action, label) {
     syncRows();
   }
   // Proxmox answers with a task id and works on it afterwards, so the status
-  // in /cluster/resources lags the request. Read it now for the error case,
-  // and once more when the task has had time to finish.
+  // in /cluster/resources lags the request. Read it now for the error case;
+  // refresh() then moves the poll to F37's fast rate, which follows the guest
+  // until it settles.
   refresh();
-  setTimeout(refresh, 3000);
 }
 
 // Fills an existing power-actions <td> with this guest's buttons. Shared by
@@ -676,7 +731,7 @@ async function power(g, action, label) {
 // state actually changed — the one case where listeners must be rebound.
 function fillPowerCell(td, g) {
   td.replaceChildren();
-  const working = busy.has(guestKey(g));
+  const working = isWorking(g);
   // `hasOwn`, not a bare lookup: g.status comes from the server, and
   // "constructor" would otherwise resolve to something that isn't a list.
   const buttons = Object.hasOwn(POWER_BUTTONS, g.status)
@@ -775,7 +830,7 @@ function createRowEntry(g) {
     status: g.status,
     cpuText: cpuText(g),
     memText: memText(g),
-    working: busy.has(guestKey(g)),
+    working: isWorking(g),
     haystack: haystack(g),
     // F25: the detail strip, built on first open and kept afterwards so
     // reopening costs nothing. `open` is its own flag rather than being read
@@ -903,7 +958,7 @@ function patchRow(entry, g) {
   const pinned = pins.has(g.vmid);
   if (pinned !== entry.pinned) markPin(entry, pinned);
 
-  const working = busy.has(guestKey(g));
+  const working = isWorking(g);
   if (g.status !== entry.status || working !== entry.working) {
     fillPowerCell(entry.powerTd, g);
   }
@@ -1001,13 +1056,19 @@ async function refresh() {
     // F26: was a fixed vmid order. syncRows() reorders rows from this array,
     // so the sort is the whole mechanism.
     guests.sort(compareGuests);
-    // A note from syncRows() wins: it is about something that just happened
-    // to a row, which matters more than the timestamp.
+    // F37: before syncRows(), so a row whose action just finished is drawn
+    // with its real light and buttons on this same read.
+    const settled = settlePending();
+    // A note wins over the timestamp: it is about something that just
+    // happened to a row, which matters more.
     const note = syncRows();
-    status(note ?? `Updated ${new Date().toLocaleTimeString()}`);
+    status(settled ?? note ?? `Updated ${new Date().toLocaleTimeString()}`);
   } catch (err) {
     status(`Refresh failed: ${err}`);
   }
+  // F37: back to 30 s once no guest is pending. Also after a failed read,
+  // which leaves the rate as it is.
+  syncPolling();
 }
 
 $("search").addEventListener("input", applyFilter);
