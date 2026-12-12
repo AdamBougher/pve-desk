@@ -1738,6 +1738,12 @@ time the cell holds text and the column width changes. Rejected: one shared
 word ("Working…"), because then a pending Shutdown and a pending Stop look the
 same.
 
+**Verified 2026-12-12 on a live node:** Shutdown and Stop to `stopped`, and
+Start to `running`, each with the amber light and the status line. The
+2-minute limit, the pause under F23 and a rejected request were tested only
+in `driver.mjs`. They are in #30. The fast poll also replaces the fixed read
+at +3 s, so #30's "second read after a power action is late enough" is gone.
+
 ---
 
 ## Cut and superseded features
