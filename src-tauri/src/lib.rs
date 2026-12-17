@@ -76,6 +76,8 @@ pub fn run() {
             commands::set_pinned,
             commands::power_action,
             commands::guest_options,
+            commands::guest_tasks,
+            commands::task_log,
             commands::check_updates,
             commands::node_changelog,
             commands::package_changelog,

@@ -356,6 +356,142 @@ pub struct GuestOption {
 
 type RawConfig = serde_json::Map<String, serde_json::Value>;
 
+/// Tasks asked for, and log lines kept (F27). A log keeps its last lines:
+/// a failed task ends with its error.
+const TASK_LIMIT: u32 = 50;
+const LOG_LINES: u64 = 200;
+
+/// One row of `/nodes/{node}/tasks`.
+#[derive(Debug, Deserialize)]
+struct RawTask {
+    upid: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    starttime: u64,
+    #[serde(default)]
+    endtime: Option<u64>,
+    /// `OK`, `WARNINGS: n`, an error text, or absent while it runs.
+    #[serde(default)]
+    status: Option<String>,
+}
+
+/// One task of a guest, ready to show (F27).
+#[derive(Debug, PartialEq, Serialize)]
+pub struct GuestTask {
+    upid: String,
+    label: String,
+    user: String,
+    start: u64,
+    end: Option<u64>,
+    /// `ok`, `warning`, `error`, `running` or `unknown`.
+    outcome: &'static str,
+    /// The node's text for a task that did not end well.
+    detail: Option<String>,
+}
+
+/// The last lines of one task's log, and how many it has.
+#[derive(Debug, Serialize)]
+pub struct TaskLog {
+    lines: Vec<String>,
+    total: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct LogLine {
+    #[serde(default)]
+    t: String,
+}
+
+/// A log read keeps `total` beside `data`, outside the usual wrapper.
+#[derive(Debug, Deserialize)]
+struct LogPage {
+    data: Vec<LogLine>,
+    #[serde(default)]
+    total: u64,
+}
+
+/// The word for a task type. A type this does not know shows as the node
+/// wrote it.
+fn task_label(kind: &str) -> String {
+    match kind {
+        "qmstart" | "vzstart" => "Start",
+        "qmstop" | "vzstop" => "Stop",
+        "qmshutdown" | "vzshutdown" => "Shutdown",
+        "qmreboot" | "vzreboot" => "Reboot",
+        "vzdump" => "Backup",
+        "qmsnapshot" | "vzsnapshot" => "Snapshot",
+        "qmigrate" | "vzmigrate" => "Migrate",
+        "qmrestore" | "vzrestore" => "Restore",
+        "qmclone" | "vzclone" => "Clone",
+        other => other,
+    }
+    .to_string()
+}
+
+fn task_outcome(status: Option<&str>) -> (&'static str, Option<String>) {
+    match status {
+        None | Some("running") => ("running", None),
+        Some("OK") => ("ok", None),
+        Some("unknown") => ("unknown", None),
+        Some(s) if s.starts_with("WARNINGS") => ("warning", Some(s.to_string())),
+        Some(s) => ("error", Some(s.to_string())),
+    }
+}
+
+/// Newest first, with each task's outcome worked out.
+fn task_rows(raw: Vec<RawTask>) -> Vec<GuestTask> {
+    let mut out: Vec<GuestTask> = raw
+        .into_iter()
+        .map(|t| {
+            let (outcome, detail) = task_outcome(t.status.as_deref());
+            GuestTask {
+                label: task_label(&t.kind),
+                upid: t.upid,
+                user: t.user,
+                start: t.starttime,
+                end: t.endtime,
+                outcome,
+                detail,
+            }
+        })
+        .collect();
+    out.sort_by_key(|t| std::cmp::Reverse(t.start));
+    out
+}
+
+/// The page sends a UPID, and it goes into the URL path (F27). It must be a
+/// task of this node and this guest, shaped as Proxmox writes one:
+/// `UPID:node:pid:pstart:starttime:type:id:user:`. Anything else is refused,
+/// so the command cannot read another guest's task or change the path.
+fn check_upid(node: &str, vmid: u32, upid: &str) -> Result<()> {
+    let hex = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit());
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | '!'))
+    };
+    let f: Vec<&str> = upid.split(':').collect();
+    let ok = f.len() == 9
+        && f[0] == "UPID"
+        && f[1] == node
+        && hex(f[2])
+        && hex(f[3])
+        && hex(f[4])
+        && word(f[5])
+        && f[6] == vmid.to_string()
+        && word(f[7])
+        && f[8].is_empty();
+    if !ok {
+        return Err(Error::Api(format!(
+            "not a task of guest {vmid} on {node}: {upid:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// A config value as text. Proxmox sends a number as a number or a string.
 fn config_text(config: &RawConfig, key: &str) -> Option<String> {
     match config.get(key)? {
@@ -840,6 +976,55 @@ impl Session {
         Ok(guest_options(kind, &config))
     }
 
+    /// F27: the recent tasks of one guest, newest first. `source=all` adds
+    /// the tasks that still run; the default is finished ones only.
+    pub async fn guest_tasks(&self, node: &str, vmid: u32) -> Result<Vec<GuestTask>> {
+        check_node(node)?;
+        let raw: Vec<RawTask> = self
+            .get(&format!(
+                "/nodes/{node}/tasks?vmid={vmid}&source=all&limit={TASK_LIMIT}"
+            ))
+            .await?;
+        Ok(task_rows(raw))
+    }
+
+    async fn log_page(&self, path: &str, start: u64) -> Result<LogPage> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api2/json{path}?start={start}&limit={LOG_LINES}",
+                self.base_url
+            ))
+            .header("Cookie", self.cookie())
+            .send()
+            .await?;
+        Ok(check(resp)?.json().await?)
+    }
+
+    /// F27: the last lines of one task's log. A log over `LOG_LINES` lines
+    /// takes a second read from the tail.
+    pub async fn task_log(&self, node: &str, vmid: u32, upid: &str) -> Result<TaskLog> {
+        check_node(node)?;
+        check_upid(node, vmid, upid)?;
+        let path = format!("/nodes/{node}/tasks/{}/log", encode(upid));
+        let refused = |e: Error| match e.status() {
+            Some(403) => Error::Api(format!(
+                "the account needs Sys.Audit on /nodes/{node} to read this task's log"
+            )),
+            _ => e,
+        };
+        let mut page = self.log_page(&path, 0).await.map_err(refused)?;
+        if page.total > LOG_LINES {
+            page = self
+                .log_page(&path, page.total - LOG_LINES)
+                .await
+                .map_err(refused)?;
+        }
+        let lines: Vec<String> = page.data.into_iter().map(|l| l.t).collect();
+        let total = page.total.max(lines.len() as u64);
+        Ok(TaskLog { lines, total })
+    }
+
     async fn pending_updates(&self, node: &str) -> Result<Vec<Update>> {
         check_node(node)?;
         self.get(&format!("/nodes/{node}/apt/update")).await
@@ -954,9 +1139,85 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_kind, check_node, check_power, encode, group_changelogs, guest_options, new_entries,
-        ApiResponse, Guest, RawChangelog, RawConfig, Update, POWER_ACTIONS,
+        check_kind, check_node, check_power, check_upid, encode, group_changelogs, guest_options,
+        new_entries, task_rows, ApiResponse, Guest, LogPage, RawChangelog, RawConfig, RawTask,
+        Update, POWER_ACTIONS,
     };
+
+    const TASKS: &str = r#"{"data":[
+        {"upid":"UPID:pve:0001:0002:6A00:vzdump:100:root@pam:","type":"vzdump",
+         "user":"root@pam","starttime":1000,"endtime":1300,"status":"OK"},
+        {"upid":"UPID:pve:0001:0002:6C00:qmstart:100:root@pam:","type":"qmstart",
+         "user":"root@pam","starttime":3000,"endtime":3002,"status":"OK"},
+        {"upid":"UPID:pve:0001:0002:6B00:vzdump:100:root@pam:","type":"vzdump",
+         "user":"root@pam","starttime":2000,"endtime":2100,
+         "status":"job errors"},
+        {"upid":"UPID:pve:0001:0002:6D00:qmshutdown:100:root@pam:","type":"qmshutdown",
+         "user":"root@pam","starttime":4000},
+        {"upid":"UPID:pve:0001:0002:6E00:vzdump:100:root@pam:","type":"vzdump",
+         "user":"root@pam","starttime":500,"endtime":600,"status":"WARNINGS: 2"},
+        {"upid":"UPID:pve:0001:0002:6F00:aptupdate::root@pam:","type":"aptupdate",
+         "user":"root@pam","starttime":100,"endtime":101,"status":"unknown"}
+    ]}"#;
+
+    #[test]
+    fn lists_tasks_newest_first_with_an_outcome() {
+        let body: ApiResponse<Vec<RawTask>> = serde_json::from_str(TASKS).unwrap();
+        let tasks = task_rows(body.data);
+        let seen: Vec<(&str, &str)> = tasks
+            .iter()
+            .map(|t| (t.label.as_str(), t.outcome))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Shutdown", "running"),
+                ("Start", "ok"),
+                ("Backup", "error"),
+                ("Backup", "ok"),
+                ("Backup", "warning"),
+                ("aptupdate", "unknown"),
+            ]
+        );
+        assert_eq!(tasks[0].end, None);
+        assert_eq!(tasks[2].detail.as_deref(), Some("job errors"));
+        assert_eq!(tasks[4].detail.as_deref(), Some("WARNINGS: 2"));
+        assert_eq!(tasks[1].detail, None);
+    }
+
+    #[test]
+    fn reads_a_log_page_with_its_total() {
+        let page: LogPage = serde_json::from_str(
+            r#"{"data":[{"n":1,"t":"INFO: starting"},{"n":2,"t":"<b>x</b>"}],"total":5000}"#,
+        )
+        .unwrap();
+        assert_eq!(page.total, 5000);
+        assert_eq!(page.data[1].t, "<b>x</b>");
+        // A node that leaves `total` out still gives the lines.
+        let page: LogPage = serde_json::from_str(r#"{"data":[{"n":1,"t":"a"}]}"#).unwrap();
+        assert_eq!((page.total, page.data.len()), (0, 1));
+    }
+
+    #[test]
+    fn accepts_the_upid_of_this_guest_only() {
+        let ok = "UPID:pve:0001A2B3:0002C4D5:6A1B2C3D:vzdump:100:root@pam:";
+        assert!(check_upid("pve", 100, ok).is_ok());
+        assert!(check_upid("pve", 100, "UPID:pve:00:00:6A:vzdump:100:u@pve!tok:").is_ok());
+        for (node, vmid, bad) in [
+            ("pve", 101, ok),  // another guest
+            ("pve2", 100, ok), // another node
+            ("pve", 100, ""),
+            ("pve", 100, "UPID:pve:00:00:6A:vzdump:100:root@pam"), // no trailing colon
+            ("pve", 100, "UPID:pve:00:00:6A:vzdump:100:root@pam:x"),
+            ("pve", 100, "UPID:pve:00:00:6A:vzdump:100:../../x:"),
+            ("pve", 100, "UPID:pve:00:00:6A:vzdump/..:100:root@pam:"),
+            ("pve", 100, "UPID:pve:zz:00:6A:vzdump:100:root@pam:"),
+            ("pve", 100, "UPID:pve:00:00:6A:vzdump:100:root@pam:?x=1:"),
+            ("pve", 100, "../tasks/x/log"),
+        ] {
+            assert!(check_upid(node, vmid, bad).is_err(), "{bad:?} was accepted");
+        }
+    }
 
     /// F29: the lines as `label=value`, from a sample config response.
     fn options(kind: &str, json: &str) -> Vec<String> {
