@@ -1791,6 +1791,52 @@ again.
 changes applied, so a VM could show memory it gets only after a restart. (API
 viewer, read 2026-12-16.) The call needs `VM.Audit`, as the guest list does.
 
+### A guest's tasks in Home (F27, 2026-12-17)
+**Q27.1: task history only.** "Logs" means what Proxmox recorded about the
+guest (`GET /nodes/{node}/tasks?vmid=`, then one task's log). The guest's own
+journal needs the shell (F28) or a guest-agent exec, which is another feature
+with other permissions. Rejected: a node-journal view filtered to the guest.
+The journal has no VMID field, so the filter would guess.
+
+**Q27.2: read on open.** One read on a press; closing and pressing again reads
+again. No timer and no tail, so the pull-on-demand model stays. A running task
+shows its lines so far.
+
+**Q27.3: no new permission, a shorter list.** From the API viewer (read
+2026-12-17): the list shows the tasks the account started, and all of them
+with `Sys.Audit` on the node. The log needs the same: the owner, or
+`Sys.Audit`. So a normal account sees its own tasks and no error. The list
+note says "tasks this account may read". Tested live only as `root@pam`,
+which proves nothing about a normal account (#30).
+
+**`source=all`.** The default is `archive`: finished tasks only. A running
+backup would be missing.
+
+**A log is cut to its last 200 lines.** A backup log has thousands of lines
+and the error is at the end. The node sends `total` beside `data`; if it is
+over 200, a second read starts at `total - 200`. The page shows the total.
+
+**The page sends a node, a VMID and a UPID.** `check_upid` in `api.rs` accepts
+only a UPID of nine fields whose node is the request's node and whose id is
+the request's VMID, so a page cannot read another guest's task through this
+command. The UPID is percent-encoded into the path, as the Proxmox web UI
+does.
+
+**Q27.4: only a task that did not end OK opens its log** (2026-12-17, after
+the first live run). The log of a task that ended OK is one line, "TASK OK",
+and the outcome word already says it. So an OK task is a plain row, with no
+button and no read. Failed, Warnings, Running and Unknown open a log. The
+user said "only red"; a warning's log holds the warnings and a running task's
+holds its lines so far, so those stay openable.
+
+**The buttons sit at the right end of the detail line**, and the tasks are
+columns (type, time, user, duration, outcome), not one run of text.
+
+**The outcome is computed in Rust.** `OK` is ok, `WARNINGS: n` is a warning,
+no status is running, `unknown` is unknown, and any other text is an error
+with that text as its detail. Each outcome has a shape and a word (as F31),
+so it does not depend on colour.
+
 ## Cut and superseded features
 
 **F1. First-run setup** `[-]` Superseded by F16. There is no separate
