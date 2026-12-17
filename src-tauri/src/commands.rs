@@ -1,7 +1,7 @@
 //! Tauri commands: the bridge between the HTML frontend and Rust.
 //! The frontend calls these with `window.__TAURI__.core.invoke("name", {...})`.
 
-use crate::api::{self, Changelog, Guest, NodeUpdates, PackageChanges, Session};
+use crate::api::{self, Changelog, Guest, GuestOption, NodeUpdates, PackageChanges, Session};
 use crate::config::{self, Config, HostConfig};
 use crate::error::{Error, Result};
 use crate::platform::{Os, Platform};
@@ -394,6 +394,29 @@ pub async fn power_action(
     match session.power(&node, &kind, vmid, &action).await {
         Err(Error::Unauthorized) => match relogin(&state, &name).await {
             Ok(session) => session.power(&node, &kind, vmid, &action).await,
+            Err(e) => {
+                session_lost(&app, &state, &e);
+                Err(e)
+            }
+        },
+        other => other,
+    }
+}
+
+/// F29: one guest's options. Read-only; `node` and `kind` are checked in
+/// `api.rs` before they reach a URL.
+#[tauri::command]
+pub async fn guest_options(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node: String,
+    kind: String,
+    vmid: u32,
+) -> Result<Vec<GuestOption>> {
+    let (name, session) = fresh_session(&state).await?;
+    match session.guest_options(&node, &kind, vmid).await {
+        Err(Error::Unauthorized) => match relogin(&state, &name).await {
+            Ok(session) => session.guest_options(&node, &kind, vmid).await,
             Err(e) => {
                 session_lost(&app, &state, &e);
                 Err(e)

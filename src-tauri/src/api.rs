@@ -336,10 +336,190 @@ fn check_power(kind: &str, action: &str) -> Result<()> {
     if !POWER_ACTIONS.contains(&action) {
         return Err(Error::Api(format!("action not allowed: {action}")));
     }
+    check_kind(kind)
+}
+
+/// The guest type is a URL path segment too, so it is an exact match.
+fn check_kind(kind: &str) -> Result<()> {
     if kind != "qemu" && kind != "lxc" {
         return Err(Error::Api(format!("unknown guest type: {kind}")));
     }
     Ok(())
+}
+
+/// One line of a guest's options, ready to show (F29).
+#[derive(Debug, PartialEq, Serialize)]
+pub struct GuestOption {
+    label: String,
+    value: String,
+}
+
+type RawConfig = serde_json::Map<String, serde_json::Value>;
+
+/// A config value as text. Proxmox sends a number as a number or a string.
+fn config_text(config: &RawConfig, key: &str) -> Option<String> {
+    match config.get(key)? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(u8::from(*b).to_string()),
+        _ => None,
+    }
+}
+
+/// The keys `{prefix}0`, `{prefix}1`, … that the config holds, in number
+/// order. `scsihw` is not a `scsi` device, so the rest must be a number.
+fn numbered(config: &RawConfig, prefix: &str) -> Vec<String> {
+    let mut found: Vec<u32> = config
+        .keys()
+        .filter_map(|k| k.strip_prefix(prefix)?.parse().ok())
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|n| format!("{prefix}{n}")).collect()
+}
+
+/// One sub-option of a property string such as `virtio=AA:BB,bridge=vmbr0`.
+fn property<'a>(value: &'a str, name: &str) -> Option<&'a str> {
+    value
+        .split(',')
+        .find_map(|part| part.split_once('=').filter(|(k, _)| *k == name))
+        .map(|(_, v)| v)
+}
+
+/// The part of a property string that can be written without its name.
+fn default_property<'a>(value: &'a str, names: &[&str]) -> Option<&'a str> {
+    value
+        .split(',')
+        .next()
+        .filter(|first| !first.contains('='))
+        .or_else(|| names.iter().find_map(|name| property(value, name)))
+}
+
+/// Proxmox gives memory in MiB; a VM's can be written `current=2048`.
+fn memory_text(value: &str) -> String {
+    let mib = default_property(value, &["current"]).unwrap_or(value);
+    match mib.parse::<u64>() {
+        Ok(n) if n >= 1024 && n % 1024 == 0 => format!("{} GiB", n / 1024),
+        Ok(n) => format!("{n} MiB"),
+        Err(_) => value.to_string(),
+    }
+}
+
+fn switch_text(value: &str, on: &str, off: &str) -> String {
+    match value {
+        "1" => on.to_string(),
+        "0" => off.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn disk_text(value: &str) -> String {
+    let volume = default_property(value, &["file", "volume"]).unwrap_or(value);
+    match property(value, "size") {
+        Some(size) => format!("{volume}, {size}"),
+        None => volume.to_string(),
+    }
+}
+
+fn network_text(kind: &str, value: &str) -> String {
+    let mut parts = Vec::new();
+    if kind == "lxc" {
+        parts.extend(property(value, "name").map(str::to_string));
+    } else {
+        // `virtio=<MAC>` is the usual form; `model=virtio` is the long one.
+        let model = property(value, "model")
+            .or_else(|| value.split(',').next()?.split('=').next())
+            .filter(|m| !m.is_empty());
+        parts.extend(model.map(str::to_string));
+    }
+    parts.extend(property(value, "bridge").map(|b| format!("bridge {b}")));
+    parts.extend(property(value, "tag").map(|t| format!("VLAN {t}")));
+    parts.extend(property(value, "ip").map(|ip| format!("IPv4 {ip}")));
+    parts.extend(property(value, "ip6").map(|ip| format!("IPv6 {ip}")));
+    if property(value, "link_down") == Some("1") {
+        parts.push("disconnected".into());
+    }
+    parts.join(", ")
+}
+
+/// The options Home shows, from a guest's whole config (F29 Q29.2).
+///
+/// Only the keys named here leave this function: the config can hold
+/// secrets (`cipassword`). A key the node did not send gives no line, and
+/// a value in a form this does not know is shown as the node sent it.
+fn guest_options(kind: &str, config: &RawConfig) -> Vec<GuestOption> {
+    let mut out = Vec::new();
+    let mut add = |label: String, value: String| out.push(GuestOption { label, value });
+    let get = |key: &str| config_text(config, key);
+    let vm = kind == "qemu";
+
+    if let Some(cores) = get("cores") {
+        add("Cores".into(), cores);
+    }
+    if vm {
+        if let Some(sockets) = get("sockets") {
+            add("Sockets".into(), sockets);
+        }
+    }
+    if let Some(memory) = get("memory") {
+        add("Memory".into(), memory_text(&memory));
+    }
+
+    if vm {
+        for bus in ["ide", "sata", "scsi", "virtio", "efidisk", "tpmstate"] {
+            for key in numbered(config, bus) {
+                let Some(value) = get(&key) else { continue };
+                let label = if property(&value, "media") == Some("cdrom") {
+                    "CD/DVD"
+                } else {
+                    "Disk"
+                };
+                add(format!("{label} {key}"), disk_text(&value));
+            }
+        }
+    } else {
+        if let Some(swap) = get("swap") {
+            add("Swap".into(), memory_text(&swap));
+        }
+        if let Some(root) = get("rootfs") {
+            add("Root disk".into(), disk_text(&root));
+        }
+        for key in numbered(config, "mp") {
+            let Some(value) = get(&key) else { continue };
+            let disk = disk_text(&value);
+            let text = match property(&value, "mp") {
+                Some(path) => format!("{path}: {disk}"),
+                None => disk,
+            };
+            add(format!("Mount point {key}"), text);
+        }
+    }
+
+    for key in numbered(config, "net") {
+        if let Some(value) = get(&key) {
+            add(format!("Network {key}"), network_text(kind, &value));
+        }
+    }
+
+    if vm {
+        if let Some(boot) = get("boot") {
+            let order = property(&boot, "order").map(|o| o.replace(';', ", "));
+            add("Boot order".into(), order.unwrap_or(boot));
+        }
+        if let Some(agent) = get("agent") {
+            let enabled = default_property(&agent, &["enabled"]).unwrap_or(&agent);
+            add("Guest agent".into(), switch_text(enabled, "On", "Off"));
+        }
+        if let Some(vga) = get("vga") {
+            let display = default_property(&vga, &["type"]).unwrap_or(&vga);
+            add("Display".into(), display.to_string());
+        }
+    } else if let Some(os) = get("ostype") {
+        add("OS type".into(), os);
+    }
+    if let Some(onboot) = get("onboot") {
+        add("Start at boot".into(), switch_text(&onboot, "Yes", "No"));
+    }
+    out
 }
 
 /// Lowercase hex SHA-256 of a certificate's DER bytes — the same value the
@@ -640,6 +820,26 @@ impl Session {
         Ok(body.data)
     }
 
+    /// F29: the options of one guest, read-only. `current=1` asks for the
+    /// values in use; without it the node applies pending changes first.
+    pub async fn guest_options(
+        &self,
+        node: &str,
+        kind: &str,
+        vmid: u32,
+    ) -> Result<Vec<GuestOption>> {
+        check_node(node)?;
+        check_kind(kind)?;
+        let config: RawConfig = self
+            .get(&format!("/nodes/{node}/{kind}/{vmid}/config?current=1"))
+            .await
+            .map_err(|e| match e.status() {
+                Some(403) => Error::Api(format!("the account needs VM.Audit on /vms/{vmid}")),
+                _ => e,
+            })?;
+        Ok(guest_options(kind, &config))
+    }
+
     async fn pending_updates(&self, node: &str) -> Result<Vec<Update>> {
         check_node(node)?;
         self.get(&format!("/nodes/{node}/apt/update")).await
@@ -754,9 +954,93 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_node, check_power, encode, group_changelogs, new_entries, ApiResponse, Guest,
-        RawChangelog, Update, POWER_ACTIONS,
+        check_kind, check_node, check_power, encode, group_changelogs, guest_options, new_entries,
+        ApiResponse, Guest, RawChangelog, RawConfig, Update, POWER_ACTIONS,
     };
+
+    /// F29: the lines as `label=value`, from a sample config response.
+    fn options(kind: &str, json: &str) -> Vec<String> {
+        let body: ApiResponse<RawConfig> = serde_json::from_str(json).unwrap();
+        guest_options(kind, &body.data)
+            .into_iter()
+            .map(|o| format!("{}={}", o.label, o.value))
+            .collect()
+    }
+
+    #[test]
+    fn reads_a_vms_options() {
+        let out = options(
+            "qemu",
+            r#"{"data":{
+                "cores":4,"sockets":"1","memory":"8192","onboot":1,
+                "scsihw":"virtio-scsi-single","boot":"order=scsi0;net0",
+                "scsi10":"local-lvm:vm-100-disk-2,size=1T",
+                "scsi2":"file=local-lvm:vm-100-disk-1,iothread=1,size=32G",
+                "ide2":"none,media=cdrom","unused0":"local-lvm:vm-100-disk-9",
+                "net0":"virtio=BC:24:11:00:00:01,bridge=vmbr0,tag=20,link_down=1",
+                "agent":"enabled=1,fstrim_cloned_disks=1","vga":"qxl,memory=32",
+                "cipassword":"hunter2","digest":"abc"}}"#,
+        );
+        assert_eq!(
+            out,
+            [
+                "Cores=4",
+                "Sockets=1",
+                "Memory=8 GiB",
+                "CD/DVD ide2=none",
+                "Disk scsi2=local-lvm:vm-100-disk-1, 32G",
+                "Disk scsi10=local-lvm:vm-100-disk-2, 1T",
+                "Network net0=virtio, bridge vmbr0, VLAN 20, disconnected",
+                "Boot order=scsi0, net0",
+                "Guest agent=On",
+                "Display=qxl",
+                "Start at boot=Yes",
+            ]
+        );
+        assert!(!out.concat().contains("hunter2"));
+    }
+
+    #[test]
+    fn reads_a_containers_options() {
+        let out = options(
+            "lxc",
+            r#"{"data":{
+                "cores":2,"memory":1536,"swap":0,"ostype":"debian",
+                "rootfs":"local-zfs:subvol-101-disk-0,size=8G",
+                "mp0":"/tank/media,mp=/media,ro=1",
+                "net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:00:00:02,ip=dhcp,type=veth"}}"#,
+        );
+        assert_eq!(
+            out,
+            [
+                "Cores=2",
+                "Memory=1536 MiB",
+                "Swap=0 MiB",
+                "Root disk=local-zfs:subvol-101-disk-0, 8G",
+                "Mount point mp0=/media: /tank/media",
+                "Network net0=eth0, bridge vmbr0, IPv4 dhcp",
+                "OS type=debian",
+            ]
+        );
+    }
+
+    #[test]
+    fn options_the_node_does_not_send_are_absent() {
+        assert!(options("qemu", r#"{"data":{"digest":"abc"}}"#).is_empty());
+        // A form this does not know is shown as sent, not guessed.
+        assert_eq!(
+            options("qemu", r#"{"data":{"boot":"cdn","vga":"memory=16"}}"#),
+            ["Boot order=cdn", "Display=memory=16"]
+        );
+    }
+
+    #[test]
+    fn refuses_a_guest_type_that_could_change_the_path() {
+        assert!(check_kind("qemu").is_ok() && check_kind("lxc").is_ok());
+        for bad in ["", "QEMU", "qemu/", "../lxc", "qemu?x=1"] {
+            assert!(check_kind(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
 
     #[test]
     fn groups_changelogs_with_proxmox_first() {

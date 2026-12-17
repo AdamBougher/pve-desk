@@ -1771,6 +1771,26 @@ show in that list.
 The list needs `Sys.Audit` or `Sys.Modify` on the node; the changelog text
 needs `Sys.Modify`.
 
+### A guest's options in Home (F29, 2026-12-16)
+**Q29.1: read-only.** Changing a guest's definition needs `VM.Config.*`
+permissions, an allow-list, validation and a confirmation, so it is its own
+feature: F47 (#54). Q29.3 (the allow-list of editable keys) moved there.
+
+**Q29.2: a chosen subset, picked in Rust.** `guest_options` in `api.rs` reads
+named keys only, so the rest of the config never reaches the page. That
+matters because the config can hold `cipassword`. Rejected: a list of every
+raw key and value, which would need a mask for secrets. A field the node does
+not send is absent; the app does not fill in a Proxmox default.
+
+**An Options button in the detail, not a load on open.** F25 decided that
+opening a detail costs no API call. The button keeps that true: one call per
+press. An open list does not follow the 30 s refresh; a new press reads it
+again.
+
+**`current=1`.** Without it the endpoint returns the config with pending
+changes applied, so a VM could show memory it gets only after a restart. (API
+viewer, read 2026-12-16.) The call needs `VM.Audit`, as the guest list does.
+
 ## Cut and superseded features
 
 **F1. First-run setup** `[-]` Superseded by F16. There is no separate

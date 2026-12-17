@@ -844,6 +844,8 @@ function createRowEntry(g) {
     detailTr: null,
     detailCells: null,
     detailText: null,
+    // F29: the Options button and its list, inside the detail.
+    options: null,
   };
   markPin(entry, pins.has(g.vmid));
   paintLight(entry, g);
@@ -870,12 +872,70 @@ function buildDetail(entry, g) {
     dl.append(dt, dd);
   }
   td.append(dl);
+  buildOptions(entry, g.vmid, td);
   tr.append(td);
   entry.detailTr = tr;
   tr.classList.toggle("pinned", entry.pinned);
   entry.detailCells = cells;
   entry.detailText = {};
   fillDetail(entry, g);
+}
+
+// F29: the Options button, and the box its list goes in. The config is a
+// per-guest call, so it is sent on a press and not when the detail opens.
+function buildOptions(entry, vmid, parent) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "options-toggle";
+  button.textContent = "Options";
+  button.setAttribute("aria-expanded", "false");
+  const box = document.createElement("div");
+  box.className = "options";
+  box.hidden = true;
+  button.addEventListener("click", () => {
+    if (box.hidden) openOptions(entry, vmid);
+    else closeOptions(entry);
+  });
+  entry.options = { button, box, request: 0 };
+  parent.append(button, box);
+}
+
+function closeOptions(entry) {
+  if (!entry.options) return;
+  const { button, box } = entry.options;
+  entry.options.request++;
+  box.hidden = true;
+  button.setAttribute("aria-expanded", "false");
+}
+
+// Reads the options again on each open, so a list is never older than the
+// press that opened it.
+async function openOptions(entry, vmid) {
+  const { button, box } = entry.options;
+  // Closing, or opening again, makes an answer still on its way stale.
+  const request = ++entry.options.request;
+  box.hidden = false;
+  button.setAttribute("aria-expanded", "true");
+  box.textContent = "Reading options…";
+  let options;
+  try {
+    options = await invoke("guest_options", { node: entry.node, kind: entry.kind, vmid });
+  } catch (e) {
+    if (request === entry.options.request) box.textContent = `Could not read the options: ${e}`;
+    return;
+  }
+  if (request !== entry.options.request) return;
+  const dl = document.createElement("dl");
+  for (const { label, value } of options) {
+    const dt = document.createElement("dt");
+    dt.textContent = label;
+    const dd = document.createElement("dd");
+    dd.textContent = value;
+    dl.append(dt, dd);
+  }
+  const note = document.createElement("p");
+  note.textContent = "Read-only. To change an option, or to see the others, use Admin.";
+  box.replaceChildren(dl, note);
 }
 
 // Diffed the same way patchRow() diffs its cells (F22): an open detail whose
@@ -910,6 +970,8 @@ function toggleDetail(vmid) {
     if (!g) return;
     if (entry.detailTr) fillDetail(entry, g);
     else buildDetail(entry, g);
+  } else {
+    closeOptions(entry);
   }
   entry.open = !entry.open;
   entry.toggle.setAttribute("aria-expanded", String(entry.open));
