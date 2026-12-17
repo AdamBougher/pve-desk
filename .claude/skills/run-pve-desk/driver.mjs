@@ -93,6 +93,12 @@ const FIXTURES = {
     },
   ]},
   package_changelog: { partial: false, text: "pve-manager (9.3.1) <img src=x onerror=\"window.__XSS=1\">" },
+  // F29: what `guest_options` in api.rs returns for a VM.
+  guest_options: [
+    { label: "Cores", value: "4" },
+    { label: "Memory", value: "16 GiB" },
+    { label: "Network net0", value: 'virtio <img src=x onerror="window.__XSS=1">' },
+  ],
   get_pins: [],
   set_pinned: null,
   list_guests: [
@@ -745,6 +751,33 @@ async function smoke() {
       return r.nextElementSibling.classList.contains("detail")`)),
   );
   check("still exactly one detail row", (await detailRows()) === 1);
+
+  console.log("a guest's options (F29)");
+  const optionCalls = async () => (await calls()).filter((c) => c.cmd === "guest_options");
+  check("no options were read before the press", (await optionCalls()).length === 0);
+  await click("button.options-toggle");
+  await waitUntil(async () => (await count(".options dt")) === 3, "the options");
+  const sent = (await optionCalls())[0]?.args;
+  check("the page sends node, type and VMID only",
+    JSON.stringify(sent) === JSON.stringify({ node: "pve", kind: "qemu", vmid: 100 }),
+    JSON.stringify(sent));
+  check("an option shows its value", (await text(".options")).includes("16 GiB"));
+  check("server text is not parsed as HTML",
+    (await count(".options img")) === 0 && !(await exec(`return !!window.__XSS`)));
+  check("the list has no control that changes an option",
+    (await count(".options input, .options select, .options button")) === 0);
+  check("it says where to change them", (await text(".options")).includes("use Admin"));
+  await click("#refresh");
+  await waitUntil(async () => (await text("#status")).includes("Updated"), "refresh");
+  check("an open list survives a refresh, with no new read",
+    (await visible(".options")) && (await optionCalls()).length === 1);
+  await click("button.options-toggle");
+  check("a second press closes it", !(await visible(".options")));
+  await exec(`window.__FAIL.guest_options = "the account needs VM.Audit"; return true`);
+  await click("button.options-toggle");
+  await waitUntil(async () => (await text(".options")).includes("VM.Audit"), "the reason");
+  check("a refusal says why", (await text(".options")).includes("Could not read the options"));
+  await exec(`delete window.__FAIL.guest_options; return true`);
 
   // A guest that leaves the listing takes its detail with it and says so.
   await exec(`window.__RESPONSES.list_guests =

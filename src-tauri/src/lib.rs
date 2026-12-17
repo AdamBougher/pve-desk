@@ -75,6 +75,7 @@ pub fn run() {
             commands::get_pins,
             commands::set_pinned,
             commands::power_action,
+            commands::guest_options,
             commands::check_updates,
             commands::node_changelog,
             commands::package_changelog,

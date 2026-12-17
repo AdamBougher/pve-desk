@@ -65,6 +65,12 @@ Windows and wanted the same experience on Linux, so I built one.
   the new status, for 2 minutes at most; the status line then says it is
   stopped or running, or that it did not change. The fast poll pauses with
   the 30 s poll when nobody watches.
+- **A guest's options.** Open a guest's detail and press **Options** to read
+  its configuration from the node: cores, memory, disks, network and start at
+  boot, plus boot order, guest agent and display for a VM, and swap and mount
+  points for a container. It shows the values in use, not changes that wait
+  for a restart. It is read-only; changing an option is Admin's job. Needs
+  `VM.Audit` on the account.
 - **Certificate verification that survives renewal.** The node must either
   validate against your OS trust store *or* match the SHA-256 fingerprint you
   confirmed when you first set the connection up. So a real certificate
