@@ -8,13 +8,19 @@
 
 use crate::config::HostConfig;
 use crate::error::{Error, Result};
+use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 
 /// A logged-in session.
 #[derive(Clone)]
@@ -27,6 +33,9 @@ pub struct Session {
     /// no help from the pin (F39). A webview with no pinning of its own
     /// (WebView2, until F40) can load the node only when this is true.
     pub os_trusted: bool,
+    /// The fingerprint this connection verifies the node against, besides
+    /// the OS trust store. A shell's websocket checks the node the same way (F28).
+    pinned: Option<String>,
     http: reqwest::Client,
 }
 
@@ -462,6 +471,71 @@ fn task_rows(raw: Vec<RawTask>) -> Vec<GuestTask> {
     out
 }
 
+/// What `termproxy` returns (F28). No `Debug`: it holds a ticket.
+#[derive(Deserialize)]
+struct RawShellTicket {
+    /// A number, or a string of digits.
+    port: serde_json::Value,
+    ticket: String,
+    user: String,
+}
+
+struct ShellTicket {
+    port: u16,
+    ticket: String,
+    user: String,
+}
+
+fn shell_ticket(raw: RawShellTicket) -> Result<ShellTicket> {
+    let port = match &raw.port {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+    .and_then(|p| u16::try_from(p).ok())
+    .ok_or_else(|| Error::Api("the node sent no shell port".into()))?;
+    Ok(ShellTicket {
+        port,
+        ticket: raw.ticket,
+        user: raw.user,
+    })
+}
+
+/// The first message of a shell: who, and with which ticket. The node reads
+/// up to the newline.
+fn login_line(t: &ShellTicket) -> String {
+    format!("{}:{}\n", t.user, t.ticket)
+}
+
+/// An open shell's websocket, logged in, with any terminal output that came
+/// in the same message as the node's `OK`. No `Debug`.
+pub struct ShellSocket {
+    pub ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    pub first: Vec<u8>,
+}
+
+/// What the first bytes from the node say: `OK`, then terminal output.
+#[derive(Debug, PartialEq)]
+enum Hello<'a> {
+    More,
+    Ready(&'a [u8]),
+    Refused,
+}
+
+fn hello(buf: &[u8]) -> Hello<'_> {
+    match buf {
+        b if b.starts_with(b"OK") => Hello::Ready(&b[2..]),
+        b if b"OK".starts_with(b) => Hello::More,
+        _ => Hello::Refused,
+    }
+}
+
+/// `serial0: socket` is the only form `qm terminal` can use. A device path
+/// such as `/dev/ttyS0` is not.
+fn is_socket_serial(value: &str) -> bool {
+    value == "socket" || value.starts_with("socket,")
+}
+
 /// The page sends a UPID, and it goes into the URL path (F27). It must be a
 /// task of this node and this guest, shaped as Proxmox writes one:
 /// `UPID:node:pid:pstart:starttime:type:id:user:`. Anything else is refused,
@@ -762,6 +836,17 @@ fn http_client(
     pinned: Option<String>,
     timeout: Option<std::time::Duration>,
 ) -> Result<(reqwest::Client, Arc<Mutex<Sighting>>)> {
+    let (tls, seen) = tls_config(pinned)?;
+    let mut builder = reqwest::Client::builder().use_preconfigured_tls(tls);
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
+    Ok((builder.build()?, seen))
+}
+
+/// The TLS setup behind every connection to a node, HTTP or websocket: the
+/// one place `PinnedVerifier` is built (F28 Q28.2).
+fn tls_config(pinned: Option<String>) -> Result<(rustls::ClientConfig, Arc<Mutex<Sighting>>)> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
     for cert in loaded.certs {
@@ -787,12 +872,7 @@ fn http_client(
     .dangerous()
     .with_custom_certificate_verifier(verifier)
     .with_no_client_auth();
-
-    let mut builder = reqwest::Client::builder().use_preconfigured_tls(tls);
-    if let Some(t) = timeout {
-        builder = builder.timeout(t);
-    }
-    Ok((builder.build()?, seen))
+    Ok((tls, seen))
 }
 
 /// Turn a transport failure into a certificate error when the handshake was
@@ -838,7 +918,7 @@ pub async fn login(host: &HostConfig, password: &str, trust: Option<&str>) -> Re
     let pinned = trust
         .map(str::to_string)
         .or_else(|| host.cert_fingerprint.clone());
-    let (http, seen) = http_client(pinned, None)?;
+    let (http, seen) = http_client(pinned.clone(), None)?;
     let url = format!("{}/api2/json/access/ticket", host.base_url());
     let resp = http
         .post(&url)
@@ -861,6 +941,7 @@ pub async fn login(host: &HostConfig, password: &str, trust: Option<&str>) -> Re
         csrf_token: body.data.csrf_token,
         obtained_at: Instant::now(),
         os_trusted,
+        pinned,
         http,
     })
 }
@@ -1025,6 +1106,111 @@ impl Session {
         Ok(TaskLog { lines, total })
     }
 
+    /// F28: can this VM offer a shell? `qm terminal` needs a `serial0` of
+    /// type socket. Read on the press, so opening a detail stays free.
+    pub async fn has_serial_socket(&self, node: &str, vmid: u32) -> Result<bool> {
+        check_node(node)?;
+        let config: RawConfig = self
+            .get(&format!("/nodes/{node}/qemu/{vmid}/config?current=1"))
+            .await
+            .map_err(|e| match e.status() {
+                Some(403) => Error::Api(format!("the account needs VM.Audit on /vms/{vmid}")),
+                _ => e,
+            })?;
+        Ok(config_text(&config, "serial0").is_some_and(|v| is_socket_serial(&v)))
+    }
+
+    /// F28: ask the node for a shell. The ticket it returns is good for one
+    /// connection and is not the session ticket.
+    async fn termproxy(&self, node: &str, kind: &str, vmid: u32) -> Result<ShellTicket> {
+        check_node(node)?;
+        check_kind(kind)?;
+        let mut request = self
+            .http
+            .post(format!(
+                "{}/api2/json/nodes/{node}/{kind}/{vmid}/termproxy",
+                self.base_url
+            ))
+            .header("Cookie", self.cookie())
+            .header("CSRFPreventionToken", &self.csrf_token);
+        if kind == "qemu" {
+            request = request.form(&[("serial", "serial0")]);
+        }
+        let resp = request.send().await?;
+        let refused = |e: Error| match e.status() {
+            Some(403) => Error::Api(format!("the account needs VM.Console on /vms/{vmid}")),
+            _ => e,
+        };
+        let body: ApiResponse<RawShellTicket> = check(resp).map_err(refused)?.json().await?;
+        shell_ticket(body.data)
+    }
+
+    /// F28: open the shell's websocket and log in on it. The node checks the
+    /// session ticket in the cookie and the shell ticket in the first line.
+    /// `PinnedVerifier` decides whether the node is trusted, as for HTTP.
+    pub async fn open_shell(&self, node: &str, kind: &str, vmid: u32) -> Result<ShellSocket> {
+        let ticket = self.termproxy(node, kind, vmid).await?;
+        let url = format!(
+            "{}/api2/json/nodes/{node}/{kind}/{vmid}/vncwebsocket?port={}&vncticket={}",
+            self.base_url.replacen("https://", "wss://", 1),
+            ticket.port,
+            encode(&ticket.ticket)
+        );
+        // No `{e}` in these texts: the address holds the shell ticket.
+        let mut request = url
+            .into_client_request()
+            .map_err(|_| Error::Api("could not build the shell address".into()))?;
+        request.headers_mut().insert(
+            "Cookie",
+            self.cookie()
+                .parse()
+                .map_err(|_| Error::Api("could not build the shell request".into()))?,
+        );
+        let (tls, seen) = tls_config(self.pinned.clone())?;
+        let (mut ws, _) = connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            Some(Connector::Rustls(Arc::new(tls))),
+        )
+        .await
+        .map_err(|e| {
+            cert_rejection(&seen).unwrap_or_else(|| match e {
+                tokio_tungstenite::tungstenite::Error::Http(r) => {
+                    Error::Api(format!("the node refused the shell: HTTP {}", r.status()))
+                }
+                other => Error::Api(format!("could not open the shell: {other}")),
+            })
+        })?;
+
+        ws.send(Message::text(login_line(&ticket)))
+            .await
+            .map_err(|e| Error::Api(format!("could not open the shell: {e}")))?;
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut buf = Vec::new();
+            loop {
+                match hello(&buf) {
+                    Hello::Ready(rest) => return Ok(rest.to_vec()),
+                    Hello::Refused => return Err(Error::Api("the node refused the shell".into())),
+                    Hello::More => {}
+                }
+                match ws.next().await {
+                    Some(Ok(Message::Binary(b))) => buf.extend_from_slice(&b),
+                    Some(Ok(Message::Text(t))) => buf.extend_from_slice(t.as_bytes()),
+                    Some(Ok(_)) => {}
+                    _ => {
+                        return Err(Error::Api(
+                            "the node closed the shell before it started".into(),
+                        ))
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Api("the node did not answer the shell request".into()))??;
+        Ok(ShellSocket { ws, first })
+    }
+
     async fn pending_updates(&self, node: &str) -> Result<Vec<Update>> {
         check_node(node)?;
         self.get(&format!("/nodes/{node}/apt/update")).await
@@ -1140,9 +1326,50 @@ impl Session {
 mod tests {
     use super::{
         check_kind, check_node, check_power, check_upid, encode, group_changelogs, guest_options,
-        new_entries, task_rows, ApiResponse, Guest, LogPage, RawChangelog, RawConfig, RawTask,
-        Update, POWER_ACTIONS,
+        hello, is_socket_serial, login_line, new_entries, shell_ticket, task_rows, ApiResponse,
+        Guest, Hello, LogPage, RawChangelog, RawConfig, RawShellTicket, RawTask, Update,
+        POWER_ACTIONS,
     };
+
+    #[test]
+    fn reads_the_shell_ticket_and_builds_the_login_line() {
+        let body: ApiResponse<RawShellTicket> = serde_json::from_str(
+            r#"{"data":{"port":5900,"ticket":"PVEVNC:ABC+/=","user":"root@pam","upid":"x"}}"#,
+        )
+        .unwrap();
+        let t = shell_ticket(body.data).unwrap();
+        assert_eq!(t.port, 5900);
+        assert_eq!(login_line(&t), "root@pam:PVEVNC:ABC+/=\n");
+        // A port as a string still reads; nonsense does not.
+        let ok: RawShellTicket =
+            serde_json::from_str(r#"{"port":"5901","ticket":"t","user":"u"}"#).unwrap();
+        assert_eq!(shell_ticket(ok).unwrap().port, 5901);
+        for bad in [r#""x""#, "70000", "null"] {
+            let raw: RawShellTicket =
+                serde_json::from_str(&format!(r#"{{"port":{bad},"ticket":"t","user":"u"}}"#))
+                    .unwrap();
+            assert!(shell_ticket(raw).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn reads_the_nodes_first_bytes() {
+        assert_eq!(hello(b""), Hello::More);
+        assert_eq!(hello(b"O"), Hello::More);
+        assert_eq!(hello(b"OK"), Hello::Ready(b""));
+        assert_eq!(hello(b"OK\r\n$ "), Hello::Ready(b"\r\n$ "));
+        assert_eq!(hello(b"NO"), Hello::Refused);
+        assert_eq!(hello(b"Failed"), Hello::Refused);
+    }
+
+    #[test]
+    fn only_a_socket_serial_can_open_a_shell() {
+        assert!(is_socket_serial("socket"));
+        assert!(is_socket_serial("socket,x=1"));
+        for no in ["/dev/ttyS0", "", "sockets", "none"] {
+            assert!(!is_socket_serial(no), "{no:?} was accepted");
+        }
+    }
 
     const TASKS: &str = r#"{"data":[
         {"upid":"UPID:pve:0001:0002:6A00:vzdump:100:root@pam:","type":"vzdump",

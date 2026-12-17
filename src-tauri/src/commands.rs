@@ -7,7 +7,9 @@ use crate::api::{
 use crate::config::{self, Config, HostConfig};
 use crate::error::{Error, Result};
 use crate::platform::{Os, Platform};
+use crate::shell::{Shells, MAX_WRITE};
 use crate::{secrets, spice, AppState};
+use tauri::ipc::Channel;
 use tauri::webview::Cookie;
 use tauri::{AppHandle, Emitter, Manager, State, Url};
 
@@ -47,6 +49,7 @@ async fn fresh_session(state: &State<'_, AppState>) -> Result<(String, Session)>
 /// seconds against a connection that is gone (Q2.2).
 fn session_lost(app: &AppHandle, state: &State<'_, AppState>, why: &Error) {
     state.clear();
+    app.state::<Shells>().close_all();
     Os::set_admin_enabled(app, false);
     let _ = app.emit("session-lost", why.to_string());
 }
@@ -531,6 +534,76 @@ pub async fn package_changelog(
     }
 }
 
+/// A VM has a shell only through a serial port; say so before opening one.
+async fn open_shell(
+    session: &Session,
+    node: &str,
+    kind: &str,
+    vmid: u32,
+) -> Result<crate::api::ShellSocket> {
+    if kind == "qemu" && !session.has_serial_socket(node, vmid).await? {
+        return Err(Error::Api(
+            "this VM has no serial port, so it has no shell. In Admin, add a Serial \
+             Port (Hardware, Add) of type socket, then restart the VM."
+                .into(),
+        ));
+    }
+    session.open_shell(node, kind, vmid).await
+}
+
+/// F28: open a guest's shell. Bytes from the node arrive on `on_data`; the
+/// page sends keys with `shell_write`. Returns the shell's number. Opening
+/// one ends the shell before it.
+#[tauri::command]
+pub async fn shell_open(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    shells: State<'_, Shells>,
+    node: String,
+    kind: String,
+    vmid: u32,
+    on_data: Channel,
+) -> Result<u32> {
+    let (name, session) = fresh_session(&state).await?;
+    let socket = match open_shell(&session, &node, &kind, vmid).await {
+        Err(Error::Unauthorized) => match relogin(&state, &name).await {
+            Ok(session) => open_shell(&session, &node, &kind, vmid).await,
+            Err(e) => {
+                session_lost(&app, &state, &e);
+                Err(e)
+            }
+        },
+        other => other,
+    }?;
+    Ok(shells.start(app, socket, on_data))
+}
+
+/// F28: keys for a shell. A shell that has ended is not an error.
+#[tauri::command]
+pub fn shell_write(shells: State<'_, Shells>, id: u32, data: String) -> Result<()> {
+    if data.len() > MAX_WRITE {
+        return Err(Error::Api("too much text for one write".into()));
+    }
+    shells.write(id, data);
+    Ok(())
+}
+
+/// F28: the terminal's new size, in characters.
+#[tauri::command]
+pub fn shell_resize(shells: State<'_, Shells>, id: u32, cols: u16, rows: u16) -> Result<()> {
+    if !(1..=1000).contains(&cols) || !(1..=1000).contains(&rows) {
+        return Err(Error::Api(format!("not a terminal size: {cols}x{rows}")));
+    }
+    shells.resize(id, cols, rows);
+    Ok(())
+}
+
+/// F28: end a shell. The node's side ends with the websocket.
+#[tauri::command]
+pub fn shell_close(shells: State<'_, Shells>, id: u32) {
+    shells.close(id);
+}
+
 /// F7
 #[tauri::command]
 pub async fn open_spice(
@@ -661,6 +734,7 @@ pub fn logout(app: AppHandle) -> Result<()> {
 /// stay, so the next launch auto-logs in again.
 pub fn end_session(app: &AppHandle) -> Result<()> {
     app.state::<AppState>().clear();
+    app.state::<Shells>().close_all();
     Os::set_admin_enabled(app, false);
     // Closed, not hidden: the webview holds a session cookie, and the next
     // login may be a different connection entirely. A failed close is

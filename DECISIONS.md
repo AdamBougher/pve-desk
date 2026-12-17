@@ -1837,6 +1837,61 @@ no status is running, `unknown` is unknown, and any other text is an error
 with that text as its detail. Each outcome has a shape and a word (as F31),
 so it does not depend on colour.
 
+### A guest's shell in Home (F28, 2026-12-17)
+**Q28.1: xterm.js, vendored.** The prebuilt files go into `ui/vendor/` and
+load with a script tag. No Node, no bundler, no npm in the build. It is the
+emulator Admin's shell uses, so vim, htop, colours and resize work. Rejected:
+our own VT handler (only a prompt would work; every missing escape sequence is
+garbage on screen, and it is never finished) and a webview of Admin's console
+(that is Admin with a new label, so Home would still need Admin for the most
+used job).
+
+**Q28.2: Rust holds the websocket.** The page never holds the ticket. The
+page's own websocket could not trust a self-signed node anyway: only Admin's
+webview pins the fingerprint. The socket uses the same rustls setup as
+`http_client`, so `PinnedVerifier` stays the only verifier. New crate:
+`tokio-tungstenite` (MIT) with rustls. Bytes go to the page over a Tauri
+channel (raw bytes, no encoding); keys come back through a command.
+
+**Q28.3: containers, and VMs that have a serial0 port.** A container always
+has a console. A VM shell is `termproxy` with `serial=serial0`, and the node
+runs `qm terminal` for it, which needs a serial0 of type socket. The Shell
+button is on every running guest; a VM's config is read on the press, and a
+VM with no socket serial0 gets a message, not a dead terminal. That keeps F25
+true: opening a detail costs no request.
+
+**Q28.4: no new capability.** The channel and the commands need nothing
+beyond `core:default` on the `main` webview. The Admin webview is in no
+capability, so it cannot reach the shell.
+
+**Q28.5: a view over the list, one shell at a time.** A terminal needs 80
+columns, which the space under a row does not have, and the 30 s refresh can
+move a row. The list keeps its state under the view.
+
+**Q28.6: `shell.rs`, with its own managed state.** It opens the socket, runs
+the task and owns the map of open shells, as `spice.rs` owns the `.vv` file.
+`AppState`'s lock stays for sessions. `commands.rs` has four commands: open,
+write, resize, close.
+
+**What is vendored** (`ui/vendor/xterm/`, with its own README): `@xterm/xterm`
+6.0.0 and `@xterm/addon-fit` 0.11.0, MIT. The tarballs were checked against
+the registry's sha512 before the files were copied. The terminal uses xterm's
+DOM renderer: no canvas or WebGL addon, so there is nothing for the WebKit
+render workarounds (see "Linux rendering") to disturb.
+
+**One shell at a time is enforced in Rust too**: `Shells::start` closes the
+shell before it. Logout and a lost session close every shell, so a shell does
+not outlive its session. A shell the page never closes (the app quits) ends
+with the process; the node's `termproxy` ends when the socket closes.
+
+**The protocol** (read 2026-12-17 from `termproxy/src/main.rs` in
+`pve-xtermjs`, not from the API viewer): `POST .../{lxc|qemu}/{vmid}/termproxy`
+(a qemu guest also sends `serial=serial0`) returns `port`, `ticket`, `user`.
+`GET .../vncwebsocket?port=&vncticket=` upgrades to a websocket. The client
+then sends `user:ticket\n` within 10 s and the node answers `OK`. After that,
+input is `0:<byte length>:<data>`, a resize is `1:<cols>:<rows>:`, and `2` is a
+keep-alive that the node ignores. Both calls need `VM.Console` on the guest.
+
 ## Cut and superseded features
 
 **F1. First-run setup** `[-]` Superseded by F16. There is no separate
