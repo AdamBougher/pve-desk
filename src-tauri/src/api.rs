@@ -86,6 +86,239 @@ pub struct Guest {
     pub netout: Option<u64>,
 }
 
+/// One cluster member, from `/nodes` (F46).
+#[derive(Debug, Deserialize)]
+struct Node {
+    node: String,
+    #[serde(default)]
+    status: String,
+}
+
+/// One pending package update, from `/nodes/{node}/apt/update` (F46).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Update {
+    #[serde(rename(deserialize = "Package"))]
+    pub package: String,
+    #[serde(rename(deserialize = "Version"))]
+    pub version: String,
+    /// Absent for a package the upgrade installs for the first time.
+    #[serde(default, rename(deserialize = "OldVersion"))]
+    pub old_version: Option<String>,
+    /// `Proxmox`, `Debian`, …
+    #[serde(default, rename(deserialize = "Origin"))]
+    pub origin: String,
+}
+
+/// What one node reported. `error` says why it has no list, so one node
+/// that cannot answer does not hide the others.
+#[derive(Debug, Serialize)]
+pub struct NodeUpdates {
+    pub node: String,
+    pub updates: Vec<Update>,
+    pub error: Option<String>,
+}
+
+/// One source package from `apt/update-changelogs`, as the node sends it.
+#[derive(Debug, Deserialize)]
+pub struct RawChangelog {
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    packages: Vec<ChangedPackage>,
+    #[serde(default)]
+    entries: Vec<ChangeEntry>,
+    #[serde(default)]
+    error: Option<String>,
+    /// Proxmox sends booleans as 0/1 in places, so take either.
+    #[serde(default, rename = "unlisted-version")]
+    unlisted_version: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangedPackage {
+    package: String,
+    #[serde(default, rename = "old-version")]
+    old_version: Option<String>,
+    #[serde(default, rename = "new-version")]
+    new_version: Option<String>,
+}
+
+/// One changelog entry. The maintainer's name and address are dropped.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChangeEntry {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    changes: String,
+    #[serde(default)]
+    urgency: Option<String>,
+}
+
+/// One source package, ready to show.
+#[derive(Debug, Serialize)]
+pub struct SourceChanges {
+    source: String,
+    proxmox: bool,
+    urgent: bool,
+    from: Option<String>,
+    to: Option<String>,
+    packages: Vec<String>,
+    entries: Vec<ChangeEntry>,
+    unlisted: bool,
+    error: Option<String>,
+}
+
+/// What `changelog` can give for a node.
+#[derive(Debug, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Changelog {
+    Grouped {
+        sources: Vec<SourceChanges>,
+    },
+    /// The node has no grouped endpoint (seen on 9.2): the page asks for one
+    /// package at a time with `package_changelog`.
+    PerPackage,
+}
+
+/// One package's changelog, cut to what the update brings.
+#[derive(Debug, Serialize)]
+pub struct PackageChanges {
+    text: String,
+    /// The installed version is not in the changelog, so `text` is only the
+    /// newest few entries.
+    partial: bool,
+}
+
+/// Entries shown when the installed version cannot be found.
+const PARTIAL_ENTRIES: usize = 5;
+
+/// The version of a Debian changelog header, `name (version) dist; …`.
+fn header_version(line: &str) -> Option<&str> {
+    if line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (_, rest) = line.split_once(" (")?;
+    rest.split_once(") ").map(|(version, _)| version)
+}
+
+/// Cut a whole Debian changelog down to the entries newer than `old`. With no
+/// installed version (a new package), only the newest entry is shown. The
+/// maintainer's name and address are dropped from each trailer; the date
+/// stays.
+fn new_entries(text: &str, old: Option<&str>) -> PackageChanges {
+    let limit = if old.is_none() { 1 } else { usize::MAX };
+    let mut lines = Vec::new();
+    let mut entries = 0;
+    let mut found = old.is_none();
+    let mut partial_end = None;
+    for line in text.lines() {
+        if let Some(version) = header_version(line) {
+            if Some(version) == old {
+                found = true;
+                break;
+            }
+            if entries == limit {
+                break;
+            }
+            if entries == PARTIAL_ENTRIES {
+                partial_end = Some(lines.len());
+            }
+            entries += 1;
+        }
+        match line.strip_prefix(" -- ") {
+            Some(trailer) => {
+                if let Some((_, date)) = trailer.split_once(">  ") {
+                    lines.push(format!(" -- {date}"));
+                }
+            }
+            None => lines.push(line.to_string()),
+        }
+    }
+    if !found {
+        if let Some(end) = partial_end {
+            lines.truncate(end);
+        }
+    }
+    PackageChanges {
+        text: lines.join("\n").trim_end().to_string(),
+        partial: !found,
+    }
+}
+
+/// Percent-encode a query value. Versions hold `+`, which a query reads as a
+/// space.
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The text to show when the node refuses a changelog.
+fn changelog_refused(node: &str, e: Error) -> Error {
+    match e.status() {
+        Some(403) => Error::Api(format!(
+            "the account needs Sys.Modify on /nodes/{node} to read changelogs"
+        )),
+        _ => e,
+    }
+}
+
+/// Put Proxmox source packages first and keep the node's order otherwise.
+/// Only the update list knows a package's origin.
+fn group_changelogs(updates: &[Update], raw: Vec<RawChangelog>) -> Vec<SourceChanges> {
+    let mut out: Vec<SourceChanges> = raw
+        .into_iter()
+        .map(|c| {
+            let proxmox = c.packages.iter().any(|p| {
+                updates
+                    .iter()
+                    .any(|u| u.package == p.package && u.origin == "Proxmox")
+            });
+            let urgent = c.entries.iter().any(|e| {
+                matches!(
+                    e.urgency.as_deref(),
+                    Some("high" | "emergency" | "critical")
+                )
+            });
+            SourceChanges {
+                source: c
+                    .source
+                    .or_else(|| c.packages.first().map(|p| p.package.clone()))
+                    .unwrap_or_default(),
+                proxmox,
+                urgent,
+                from: c.packages.iter().find_map(|p| p.old_version.clone()),
+                to: c.packages.iter().find_map(|p| p.new_version.clone()),
+                packages: c.packages.into_iter().map(|p| p.package).collect(),
+                entries: c.entries,
+                unlisted: c.unlisted_version.as_bool() == Some(true)
+                    || c.unlisted_version.as_u64() == Some(1),
+                error: c.error,
+            }
+        })
+        .collect();
+    out.sort_by_key(|s| !s.proxmox);
+    out
+}
+
+/// A node name goes into the URL path, and the page sends it (F46). Only
+/// what a hostname can hold gets through.
+fn check_node(node: &str) -> Result<()> {
+    let ok = !node.is_empty() && node.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !ok {
+        return Err(Error::Api(format!("not a node name: {node:?}")));
+    }
+    Ok(())
+}
+
 /// Power actions the frontend is allowed to ask for (DECISIONS.md Q6.1):
 /// start, graceful shutdown, forced stop. `reboot` was dropped with the
 /// buttons — it is shutdown then start, and the admin panel still has it.
@@ -396,6 +629,104 @@ impl Session {
         Ok(())
     }
 
+    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let resp = self
+            .http
+            .get(format!("{}/api2/json{path}", self.base_url))
+            .header("Cookie", self.cookie())
+            .send()
+            .await?;
+        let body: ApiResponse<T> = check(resp)?.json().await?;
+        Ok(body.data)
+    }
+
+    async fn pending_updates(&self, node: &str) -> Result<Vec<Update>> {
+        check_node(node)?;
+        self.get(&format!("/nodes/{node}/apt/update")).await
+    }
+
+    /// F46: the pending updates of every node. Reads the list the node
+    /// already has; it never runs `apt update`.
+    pub async fn check_updates(&self) -> Result<Vec<NodeUpdates>> {
+        let nodes: Vec<Node> = self.get("/nodes").await?;
+        let mut out = Vec::with_capacity(nodes.len());
+        for Node { node, status } in nodes {
+            let result = if status == "online" {
+                self.pending_updates(&node)
+                    .await
+                    .map_err(|e| match e.status() {
+                        Some(403) => Error::Api("no permission (needs Sys.Audit)".into()),
+                        _ => e,
+                    })
+            } else {
+                Err(Error::Api("node is not online".into()))
+            };
+            out.push(match result {
+                // The ticket, not this node: let the caller log in again.
+                Err(Error::Unauthorized) => return Err(Error::Unauthorized),
+                Ok(mut updates) => {
+                    updates.sort_by(|a, b| {
+                        (a.origin != "Proxmox", &a.package)
+                            .cmp(&(b.origin != "Proxmox", &b.package))
+                    });
+                    updates.dedup_by(|a, b| {
+                        a.package == b.package
+                            && a.version == b.version
+                            && a.old_version == b.old_version
+                    });
+                    NodeUpdates {
+                        node,
+                        updates,
+                        error: None,
+                    }
+                }
+                Err(e) => NodeUpdates {
+                    node,
+                    updates: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+            });
+        }
+        out.sort_by(|a, b| a.node.cmp(&b.node));
+        Ok(out)
+    }
+
+    /// F46: what changes in the pending updates of one node.
+    pub async fn changelog(&self, node: &str) -> Result<Changelog> {
+        let updates = self.pending_updates(node).await?;
+        let raw = self
+            .get::<Vec<RawChangelog>>(&format!("/nodes/{node}/apt/update-changelogs"))
+            .await;
+        match raw {
+            Ok(raw) => Ok(Changelog::Grouped {
+                sources: group_changelogs(&updates, raw),
+            }),
+            Err(e) if e.status() == Some(501) => Ok(Changelog::PerPackage),
+            Err(e) => Err(changelog_refused(node, e)),
+        }
+    }
+
+    /// F46: one pending package's changelog, for a node without the grouped
+    /// endpoint. The versions come from the node's own update list, so the
+    /// page only names a package, and only a pending one is asked for.
+    pub async fn package_changelog(&self, node: &str, package: &str) -> Result<PackageChanges> {
+        let update = self
+            .pending_updates(node)
+            .await?
+            .into_iter()
+            .find(|u| u.package == package)
+            .ok_or_else(|| Error::Api(format!("no pending update for {package:?}")))?;
+        let text: String = self
+            .get(&format!(
+                "/nodes/{node}/apt/changelog?name={}&version={}",
+                encode(&update.package),
+                encode(&update.version)
+            ))
+            .await
+            .map_err(|e| changelog_refused(node, e))?;
+        Ok(new_entries(&text, update.old_version.as_deref()))
+    }
+
     /// F7: ask Proxmox for SPICE connection details. Returns the raw
     /// key/value map that goes into the `.vv` file.
     pub async fn spice_proxy(
@@ -422,7 +753,90 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_power, ApiResponse, Guest, POWER_ACTIONS};
+    use super::{
+        check_node, check_power, encode, group_changelogs, new_entries, ApiResponse, Guest,
+        RawChangelog, Update, POWER_ACTIONS,
+    };
+
+    #[test]
+    fn groups_changelogs_with_proxmox_first() {
+        let updates: ApiResponse<Vec<Update>> = serde_json::from_str(
+            r#"{"data":[
+                {"Package":"bash","Version":"5.3","OldVersion":"5.2","Origin":"Debian"},
+                {"Package":"pve-manager","Version":"9.0.3","OldVersion":"9.0.1","Origin":"Proxmox"}
+            ]}"#,
+        )
+        .unwrap();
+        let raw: ApiResponse<Vec<RawChangelog>> = serde_json::from_str(
+            r#"{"data":[
+                {"source":"bash","packages":[{"package":"bash","action":"upgrade"}],
+                 "entries":[{"package":"bash","version":"5.3","changes":"  * fix","urgency":"high"}]},
+                {"source":"pve-manager","unlisted-version":1,
+                 "packages":[{"package":"pve-manager","old-version":"9.0.1","new-version":"9.0.3"}],
+                 "entries":[]},
+                {"packages":[{"package":"mystery"}],"error":"no changelog"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let out = group_changelogs(&updates.data, raw.data);
+        let names: Vec<&str> = out.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(names, ["pve-manager", "bash", "mystery"]);
+        assert!(out[0].proxmox && out[0].unlisted && !out[0].urgent);
+        assert_eq!(out[0].from.as_deref(), Some("9.0.1"));
+        assert_eq!(out[0].to.as_deref(), Some("9.0.3"));
+        assert!(!out[1].proxmox && out[1].urgent);
+        assert_eq!(out[2].error.as_deref(), Some("no changelog"));
+    }
+
+    const LOG: &str = "pkg (2:1.2+pmx2) trixie; urgency=medium
+
+  * two
+
+ -- A Person <a@example.com>  Mon, 14 Dec 2026 10:00:00 +0100
+
+pkg (2:1.2+pmx1) trixie; urgency=medium
+
+  * one
+
+ -- A Person <a@example.com>  Mon, 07 Dec 2026 10:00:00 +0100
+";
+
+    #[test]
+    fn cuts_a_changelog_at_the_installed_version() {
+        let out = new_entries(LOG, Some("2:1.2+pmx1"));
+        assert!(!out.partial);
+        assert!(out.text.contains("* two") && !out.text.contains("* one"));
+        assert!(out.text.ends_with(" -- Mon, 14 Dec 2026 10:00:00 +0100"));
+        assert!(!out.text.contains("example.com"));
+    }
+
+    #[test]
+    fn limits_a_changelog_with_no_usable_installed_version() {
+        let long: String = (0..9)
+            .rev()
+            .map(|n| format!("pkg ({n}) trixie; urgency=low\n\n  * change {n}\n\n"))
+            .collect();
+        let unknown = new_entries(&long, Some("gone"));
+        assert!(unknown.partial);
+        assert!(unknown.text.contains("change 4") && !unknown.text.contains("change 3"));
+        let new = new_entries(&long, None);
+        assert!(!new.partial);
+        assert!(new.text.contains("change 8") && !new.text.contains("change 7"));
+    }
+
+    #[test]
+    fn encodes_versions_for_a_query() {
+        assert_eq!(encode("2:1.2+pve1~b"), "2%3A1.2%2Bpve1~b");
+    }
+
+    #[test]
+    fn refuses_node_names_that_could_change_the_path() {
+        assert!(check_node("pve-2").is_ok());
+        for bad in ["", "..", "pve/apt", "pve?x=1", "pve#", "%2e%2e"] {
+            assert!(check_node(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
 
     /// A `/cluster/resources?type=vm` response, shaped as the API viewer
     /// documents it: a running VM, a stopped container, and a template.

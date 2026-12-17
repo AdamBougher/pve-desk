@@ -69,6 +69,7 @@ function clearGuests() {
   // purpose (Q26.2) and survives a log out as it survives a restart.
   $("status-filter").value = "";
   $("count").textContent = "";
+  resetUpdates();
   $("main").hidden = true;
 }
 
@@ -281,6 +282,8 @@ async function startSession() {
   show("main");
   onHomeTab = true;
   syncPolling();
+  // F46: once per connect, not awaited — the list must not wait for it.
+  checkUpdates();
 }
 
 // F23: starts or stops the 30s poll to match whether anyone can see its
@@ -1081,6 +1084,191 @@ for (const th of document.querySelectorAll("th[data-sort]")) {
   th.firstElementChild.addEventListener("click", () => sortBy(th.dataset.sort));
 }
 
+
+// ---- F46: node updates ----
+//
+// Checked once after a connect and on "Check again", never on a timer. All
+// node and changelog text goes in with textContent.
+
+// A reply that arrives after its session ended is dropped.
+let updatesEpoch = 0;
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const versions = (from, to) => (from ? `${from} → ${to ?? "removed"}` : `new: ${to ?? "?"}`);
+
+function openUpdates(open) {
+  $("updates-panel").hidden = !open;
+  $("updates-show").textContent = open ? "Hide" : "Show";
+  $("updates-show").setAttribute("aria-expanded", String(open));
+}
+
+function resetUpdates() {
+  updatesEpoch++;
+  $("updates").hidden = true;
+  $("updates-summary").textContent = "";
+  $("updates-panel").replaceChildren();
+  $("updates-check").disabled = false;
+  openUpdates(false);
+}
+
+function updateSummary(n) {
+  if (n.error) return `${n.node}: not checked (${n.error})`;
+  if (!n.updates.length) return `${n.node}: no updates`;
+  const pve = n.updates.find((u) => u.package === "pve-manager");
+  return `${n.node}: ${plural(n.updates.length, "update")}` +
+    (pve ? `, Proxmox VE ${versions(pve.old_version, pve.version)}` : "");
+}
+
+async function checkUpdates() {
+  const epoch = ++updatesEpoch;
+  $("updates").hidden = false;
+  $("updates-summary").textContent = "Checking for updates…";
+  $("updates-check").disabled = true;
+  $("updates-show").hidden = true;
+  openUpdates(false);
+  try {
+    const nodes = await invoke("check_updates");
+    if (epoch !== updatesEpoch) return;
+    $("updates-summary").textContent = nodes.map(updateSummary).join(" · ");
+    const pending = nodes.filter((n) => n.updates.length);
+    $("updates").classList.toggle("available", pending.length > 0);
+    $("updates-show").hidden = pending.length === 0;
+    $("updates-panel").replaceChildren(...pending.map((n) => nodePanel(n, epoch)));
+  } catch (err) {
+    if (epoch !== updatesEpoch) return;
+    $("updates-summary").textContent = `Update check failed: ${err}`;
+  }
+  $("updates-check").disabled = false;
+}
+
+function nodePanel(n, epoch) {
+  const section = el("section");
+  const list = el("details");
+  list.append(el("summary", plural(n.updates.length, "package")));
+  const ul = el("ul");
+  for (const u of n.updates) {
+    ul.append(el("li", `${u.package}  ${versions(u.old_version, u.version)}`));
+  }
+  list.append(ul);
+
+  const button = el("button", "What changed");
+  const log = el("div");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    log.replaceChildren(el("p", "Reading changelogs… this can take a while."));
+    try {
+      const result = await invoke("node_changelog", { node: n.node });
+      if (epoch !== updatesEpoch) return;
+      if (result.mode === "per_package") {
+        // The same packages, now clickable, so the plain list goes.
+        list.hidden = true;
+        log.replaceChildren(...perPackageView(n, epoch));
+      } else {
+        log.replaceChildren(...changelogView(result.sources));
+      }
+      button.hidden = true;
+    } catch (err) {
+      if (epoch !== updatesEpoch) return;
+      log.replaceChildren(el("p", `No changelog: ${err}`));
+      button.disabled = false;
+    }
+  });
+
+  section.append(
+    el("h3", n.node),
+    el("p", "Install updates from Admin. The list is as new as the node's last package refresh."),
+    list,
+    button,
+    log,
+  );
+  return section;
+}
+
+// A node with no grouped changelog: one line for each package, read when it
+// is opened. Proxmox packages in the open, everything else behind one line.
+function perPackageView(n, epoch) {
+  const view = (u) => packageView(n.node, u, epoch);
+  const proxmox = n.updates.filter((u) => u.origin === "Proxmox").map(view);
+  const others = n.updates.filter((u) => u.origin !== "Proxmox");
+  const head = el("p", "Click a package to see what changed.");
+  if (!others.length) return [head, ...proxmox];
+  const rest = el("details", null, "other-sources");
+  rest.append(el("summary", plural(others.length, "other package")), ...others.map(view));
+  return [head, ...proxmox, rest];
+}
+
+function packageView(node, u, epoch) {
+  const box = el("details", null, "source");
+  const head = el("summary");
+  head.append(el("strong", u.package), ` ${versions(u.old_version, u.version)}`);
+  const body = el("div");
+  box.append(head, body);
+  // Read once; a failed read is tried again at the next open.
+  let asked = false;
+  box.addEventListener("toggle", async () => {
+    if (!box.open || asked) return;
+    asked = true;
+    body.replaceChildren(el("p", "Reading…"));
+    try {
+      const c = await invoke("package_changelog", { node, package: u.package });
+      if (epoch !== updatesEpoch) return;
+      body.replaceChildren(el("pre", c.text || "No new entries."));
+      if (c.partial) {
+        body.prepend(el("p", "The installed version is not listed. These are the newest entries."));
+      }
+    } catch (err) {
+      asked = false;
+      if (epoch !== updatesEpoch) return;
+      body.replaceChildren(el("p", `No changelog: ${err}`));
+    }
+  });
+  return box;
+}
+
+// Proxmox source packages in the open, everything else behind one line.
+function changelogView(sources) {
+  if (!sources.length) return [el("p", "The node has no changelog entries.")];
+  const proxmox = sources.filter((s) => s.proxmox).map(sourceView);
+  const others = sources.filter((s) => !s.proxmox);
+  if (!others.length) return proxmox;
+  const rest = el("details", null, "other-sources");
+  const urgent = others.filter((s) => s.urgent).length;
+  rest.append(
+    el("summary", plural(others.length, "other source package") +
+      (urgent ? ` (${urgent} high urgency)` : "")),
+    ...others.map(sourceView),
+  );
+  return [...proxmox, rest];
+}
+
+function sourceView(s) {
+  const box = el("details", null, "source");
+  const head = el("summary");
+  head.append(el("strong", s.source), ` ${versions(s.from, s.to)}`);
+  if (s.urgent) head.append(el("span", " high urgency", "urgent"));
+  box.append(head);
+  if (s.error) box.append(el("p", s.error));
+  if (s.unlisted) {
+    box.append(el("p", "The changelog does not list this version. The newest entry is shown."));
+  }
+  for (const e of s.entries) {
+    box.append(
+      el("h4", e.date ? `${e.version} — ${e.date}` : e.version),
+      el("pre", e.changes),
+    );
+  }
+  return box;
+}
+
+$("updates-show").addEventListener("click", () => openUpdates($("updates-panel").hidden));
+$("updates-check").addEventListener("click", checkUpdates);
 
 // ---- F16: always start on the launcher, never auto-connect ----
 // F26: the remembered sort is read once here, before any list exists, so the

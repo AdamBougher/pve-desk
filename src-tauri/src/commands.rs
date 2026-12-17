@@ -1,7 +1,7 @@
 //! Tauri commands: the bridge between the HTML frontend and Rust.
 //! The frontend calls these with `window.__TAURI__.core.invoke("name", {...})`.
 
-use crate::api::{self, Guest, Session};
+use crate::api::{self, Changelog, Guest, NodeUpdates, PackageChanges, Session};
 use crate::config::{self, Config, HostConfig};
 use crate::error::{Error, Result};
 use crate::platform::{Os, Platform};
@@ -394,6 +394,65 @@ pub async fn power_action(
     match session.power(&node, &kind, vmid, &action).await {
         Err(Error::Unauthorized) => match relogin(&state, &name).await {
             Ok(session) => session.power(&node, &kind, vmid, &action).await,
+            Err(e) => {
+                session_lost(&app, &state, &e);
+                Err(e)
+            }
+        },
+        other => other,
+    }
+}
+
+/// F46: the pending package updates of every node. Read-only.
+#[tauri::command]
+pub async fn check_updates(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<NodeUpdates>> {
+    let (name, session) = fresh_session(&state).await?;
+    match session.check_updates().await {
+        Err(Error::Unauthorized) => match relogin(&state, &name).await {
+            Ok(session) => session.check_updates().await,
+            Err(e) => {
+                session_lost(&app, &state, &e);
+                Err(e)
+            }
+        },
+        other => other,
+    }
+}
+
+/// F46: the changelog of one node's pending updates. Read-only; `node` is
+/// checked in `api.rs` before it reaches a URL.
+#[tauri::command]
+pub async fn node_changelog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node: String,
+) -> Result<Changelog> {
+    let (name, session) = fresh_session(&state).await?;
+    match session.changelog(&node).await {
+        Err(Error::Unauthorized) => match relogin(&state, &name).await {
+            Ok(session) => session.changelog(&node).await,
+            Err(e) => {
+                session_lost(&app, &state, &e);
+                Err(e)
+            }
+        },
+        other => other,
+    }
+}
+
+/// F46: one package's changelog, on a node with no grouped one. Read-only;
+/// `package` must be in the node's pending updates.
+#[tauri::command]
+pub async fn package_changelog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node: String,
+    package: String,
+) -> Result<PackageChanges> {
+    let (name, session) = fresh_session(&state).await?;
+    match session.package_changelog(&node, &package).await {
+        Err(Error::Unauthorized) => match relogin(&state, &name).await {
+            Ok(session) => session.package_changelog(&node, &package).await,
             Err(e) => {
                 session_lost(&app, &state, &e);
                 Err(e)

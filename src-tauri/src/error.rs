@@ -41,6 +41,16 @@ pub enum Error {
     Todo(&'static str),
 }
 
+impl Error {
+    /// The HTTP status behind the error, when the node answered with one.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Http(e) => e.status().map(|s| s.as_u16()),
+            _ => None,
+        }
+    }
+}
+
 impl Serialize for Error {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         s.serialize_str(&self.to_string())

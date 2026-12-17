@@ -139,6 +139,19 @@ tr.detail dt::after { content: ":"; }
 tr.detail dd { margin: 0 12px 0 0; font-variant-numeric: tabular-nums; }
 #status { opacity: 0.7; margin: 0; font-size: 0.9em; }
 
+/* F46: node updates. */
+#updates { margin-top: 10px; border: 1px solid #8884; padding: 6px 10px; }
+#updates.available { border-color: #e57000; }
+.updates-bar { display: flex; align-items: center; gap: 8px; }
+#updates-summary { flex: 1; }
+#updates-panel { max-height: 50vh; overflow: auto; }
+#updates h3 { font-size: 1.05em; margin-bottom: 4px; }
+#updates h4 { font-size: 0.95em; margin: 8px 0 2px; }
+#updates pre { white-space: pre-wrap; margin: 0; font-size: 0.9em; }
+#updates details { margin: 4px 0; }
+#updates details > :not(summary) { margin-left: 16px; }
+#updates .urgent { color: #d64545; }
+
 /* F16: launcher */
 #connections { list-style: none; padding: 0; }
 .connection {

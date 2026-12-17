@@ -96,6 +96,15 @@
         <button id="logout">Log out</button>
       </div>
     </header>
+    <!-- F46: pending package updates on the nodes. -->
+    <div id="updates" hidden>
+      <div class="updates-bar">
+        <span id="updates-summary"></span>
+        <button id="updates-show" aria-expanded="false" aria-controls="updates-panel">Show</button>
+        <button id="updates-check">Check again</button>
+      </div>
+      <div id="updates-panel" hidden></div>
+    </div>
     <table>
       <thead>
         <!-- F26 Q26.1: ID, Name, Node and Status sort. CPU, RAM and

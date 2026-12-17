@@ -1746,6 +1746,31 @@ at +3 s, so #30's "second read after a power action is late enough" is gone.
 
 ---
 
+### Node updates come from the node (F46, 2026-12-16)
+**The changelog is `GET /nodes/{node}/apt/update-changelogs`.** The node
+returns only the new entries, grouped by source package. Rejected:
+`apt/changelog` for each package (the app would have to cut the text itself),
+and the release notes on the Proxmox website (a new internet host, HTML
+parsing, and no single package updates). An older node without the endpoint
+still shows the package and version list.
+
+**Older nodes: one `apt/changelog` per package, read on click** (same day).
+The first live run was on two 9.2 nodes, and both answer 501 for the grouped
+endpoint. The app then lists each package and cuts its changelog at the
+installed version. The grouped view stays for nodes that have it. This takes
+back the "rejected" above for the fallback only.
+
+**Checked once after each connect, and on "Check again". No timer**, for the
+same reason as the ticket refresh: a task whose lifetime has to track the
+session earns little.
+
+**The app never runs `apt update` or an upgrade.** It reads the list the node
+already has, which the node refreshes daily. Major upgrades (8 to 9) do not
+show in that list.
+
+The list needs `Sys.Audit` or `Sys.Modify` on the node; the changelog text
+needs `Sys.Modify`.
+
 ## Cut and superseded features
 
 **F1. First-run setup** `[-]` Superseded by F16. There is no separate
