@@ -186,6 +186,16 @@ button.task[aria-expanded="true"]::after { content: "\25BE"; }
 }
 #status { opacity: 0.7; margin: 0; font-size: 0.9em; }
 
+/* F28: a guest's shell. The terminal fills the window below the header. */
+#shell-message { margin: 0 0 8px; opacity: 0.8; }
+#shell-term {
+  height: calc(100vh - 140px);
+  min-height: 200px;
+  padding: 4px;
+  background: #000;
+}
+#shell-term .xterm { height: 100%; }
+
 /* F46: node updates. */
 #updates { margin-top: 10px; border: 1px solid #8884; padding: 6px 10px; }
 #updates.available { border-color: #e57000; }

@@ -111,6 +111,11 @@ const FIXTURES = {
       user: "root@pam", start: 1765000100, end: 1765000103, outcome: "ok", detail: null },
   ],
   task_log: { total: 3, lines: ["INFO: starting", "ERROR: <b>disk full</b>", "INFO: end"] },
+  // F28: a shell's number. The rest return nothing.
+  shell_open: 7,
+  shell_write: null,
+  shell_resize: null,
+  shell_close: null,
   get_pins: [],
   set_pinned: null,
   list_guests: [
@@ -156,10 +161,19 @@ window.__LISTENERS = {};
 // under test is what the launcher does BEFORE any probe comes back — the
 // hang has to be in place before main.js's showLauncher() runs.
 window.__HANG_PROBE = new URLSearchParams(location.search).get("hangprobe");
+// F28: shell_open hands the page a channel; the test pushes bytes through the
+// last one, as Rust would.
+window.__CHANNELS = [];
 window.__TAURI__ = {
   core: {
+    Channel: class {
+      constructor() { this.onmessage = null; window.__CHANNELS.push(this); }
+    },
     invoke(cmd, args) {
-      window.__CALLS.push({ cmd, args });
+      // A channel cannot be serialised for the test; it is named instead.
+      const shown = args && Object.fromEntries(Object.entries(args).map(([k, v]) =>
+        [k, v instanceof window.__TAURI__.core.Channel ? "<channel>" : v]));
+      window.__CALLS.push({ cmd, args: shown });
       if (cmd in window.__FAIL) return Promise.reject(window.__FAIL[cmd]);
       if (cmd === "probe_connection" && args && args.name === window.__HANG_PROBE) {
         return new Promise(() => {}); // never settles, like an unroutable host
@@ -352,6 +366,15 @@ async function type(sel, value) {
   await new Promise((r) => setTimeout(r, 120));
 }
 
+// Real key presses, to whatever has the focus (xterm's hidden textarea).
+async function pressKeys(text) {
+  const actions = [...text].flatMap((c) => [
+    { type: "keyDown", value: c },
+    { type: "keyUp", value: c },
+  ]);
+  await s("POST", "/actions", { actions: [{ type: "key", id: "kb", actions }] });
+  await new Promise((r) => setTimeout(r, 150));
+}
 async function waitUntil(fn, what, ms = 5000) {
   const until = Date.now() + ms;
   for (;;) {
@@ -849,6 +872,73 @@ async function smoke() {
   check("a refused list says why", (await text(".tasks")).includes("no route to the node"));
   await exec(`delete window.__FAIL.guest_tasks; return true`);
 
+  console.log("a guest's shell (F28)");
+  const shellCalls = async (cmd) => (await calls()).filter((c) => c.cmd === cmd);
+  const shellButtons = () => exec(`return [...document.querySelectorAll("#guests tr.detail")]
+    .map(r => r.querySelector("button.shell-toggle").hidden)`);
+  check("a running guest has a Shell button", JSON.stringify(await shellButtons()) === "[false]",
+    JSON.stringify(await shellButtons()));
+  // Guest 103 is stopped in the fixtures, whatever the earlier sections did to 101.
+  const toggle103 = `[...document.querySelectorAll("#guests tr:not(.detail)")]
+      .find(r => r.querySelector("button.disclose").textContent.trim() === "103")
+      .querySelector("button.disclose")`;
+  await exec(`${toggle103}.click(); return true`);
+  check("a stopped guest has none", JSON.stringify(await shellButtons()) === "[false,true]",
+    JSON.stringify(await shellButtons()));
+  await exec(`${toggle103}.click(); return true`);
+  check("no shell was opened before the press", (await shellCalls("shell_open")).length === 0);
+  await click("button.shell-toggle:not([hidden])");
+  await waitUntil(async () => (await count("#shell-term .xterm")) === 1, "the terminal");
+  check("the shell view replaces the list", (await visible("#shell")) && !(await visible("#main")));
+  check("the title names the guest", (await text("#shell-title")).includes("truenas"));
+  const opened = (await shellCalls("shell_open"))[0]?.args ?? {};
+  check("the page sends node, type, VMID and a channel only",
+    Object.keys(opened).sort().join() === "kind,node,onData,vmid" && opened.node === "pve" &&
+      opened.kind === "qemu" && opened.vmid === 100 && opened.onData === "<channel>",
+    JSON.stringify(opened));
+  // "hello \u00e9 world\r\n" as UTF-8 bytes, the way Rust sends them.
+  await exec(`window.__CHANNELS.at(-1).onmessage(new Uint8Array([104,101,108,108,111,32,195,169,32,119,111,114,108,100,13,10]).buffer); return true`);
+  // The text buffer, not the drawn rows: xterm draws on a frame callback, and
+  // this window never paints. `shell` is main.js's own top-level binding.
+  const firstLine = () => exec(`return shell && shell.term
+    ? shell.term.buffer.active.getLine(0).translateToString(true) : ""`);
+  await waitUntil(async () => (await firstLine()).includes("hello"), "node output");
+  check("bytes from the node reach the terminal, UTF-8 intact", (await firstLine()) === "hello \u00e9 world",
+    await firstLine());
+  check("the poll stopped with the list hidden", await exec(`return !!document.querySelector("#main").hidden`));
+  await pressKeys("ls");
+  await waitUntil(async () => (await shellCalls("shell_write")).length >= 2, "keys", 3000)
+    .catch(() => {});
+  const typed = await shellCalls("shell_write");
+  check("keys go to shell_write with the shell's number",
+    typed.map((c) => c.args.data).join("") === "ls" && typed.every((c) => c.args.id === 7 &&
+      Object.keys(c.args).sort().join() === "data,id"),
+    JSON.stringify(typed.map((c) => c.args)));
+  const resized = (await shellCalls("shell_resize")).map((c) => c.args);
+  check("the size is sent with the shell's number",
+    resized.length > 0 && resized.every((a) => a.id === 7 && a.cols > 0 && a.rows > 0),
+    JSON.stringify(resized));
+  await emit("shell-closed", { id: 7, reason: "the shell ended" });
+  await waitUntil(() => visible("#shell-message"), "the ended message");
+  check("a shell the node ended says so, and keeps its text",
+    (await text("#shell-message")).includes("the shell ended") &&
+      (await firstLine()).includes("hello"));
+  await click("#shell-close");
+  check("Close ends the shell by number",
+    JSON.stringify((await shellCalls("shell_close")).map((c) => c.args)) === JSON.stringify([{ id: 7 }]));
+  check("Close brings the list back, and the terminal is gone",
+    (await visible("#main")) && !(await visible("#shell")) && (await count("#shell-term .xterm")) === 0);
+
+  // A VM with no serial port: the node's reason, and no terminal.
+  await exec(`window.__FAIL.shell_open = "this VM has no serial port, so it has no shell."; return true`);
+  await click("button.shell-toggle:not([hidden])");
+  await waitUntil(async () => (await text("#shell-message")).includes("Could not open"), "the reason");
+  check("a refused shell says why",
+    (await text("#shell-message")).includes("no serial port") && (await count("#shell-term .xterm")) === 0);
+  await click("#shell-close");
+  await exec(`delete window.__FAIL.shell_open; return true`);
+  check("and Close still returns to the list", await visible("#main"));
+
   // A guest that leaves the listing takes its detail with it and says so.
   await exec(`window.__RESPONSES.list_guests =
     window.__RESPONSES.list_guests.filter(g=>g.vmid!==100); return true`);
@@ -1161,6 +1251,16 @@ async function smoke() {
   await waitUntil(async () => (await text("#status")).includes("596"), "error in status");
   check("fetch error shown to the user", (await text("#status")).includes("596"));
   await exec(`delete window.__FAIL.list_guests; return true`);
+
+  console.log("a lost session closes the shell (F28)");
+  await exec(`[...document.querySelectorAll("#guests tr:not(.detail)")]
+      .find(r=>r.textContent.includes("truenas")).querySelector("button.disclose").click(); return true`);
+  await click("button.shell-toggle:not([hidden])");
+  await waitUntil(() => visible("#shell"), "the shell view");
+  await emit("session-lost", "ticket rejected and re-login failed");
+  await waitUntil(() => visible("#launcher"), "launcher back");
+  check("the shell view is gone with the session",
+    !(await visible("#shell")) && (await count("#shell-term .xterm")) === 0);
 
   console.log("session-lost returns to the launcher");
   await emit("session-lost", "ticket rejected and re-login failed");

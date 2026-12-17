@@ -17,6 +17,7 @@ mod config;
 mod error;
 mod platform;
 mod secrets;
+mod shell;
 mod spice;
 mod tray;
 
@@ -63,6 +64,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState::default())
+        .manage(shell::Shells::default())
         .invoke_handler(tauri::generate_handler![
             commands::list_connections,
             commands::probe_connection,
@@ -81,6 +83,10 @@ pub fn run() {
             commands::check_updates,
             commands::node_changelog,
             commands::package_changelog,
+            commands::shell_open,
+            commands::shell_write,
+            commands::shell_resize,
+            commands::shell_close,
             commands::open_spice,
             commands::open_admin_panel,
             commands::hide_admin_panel,
