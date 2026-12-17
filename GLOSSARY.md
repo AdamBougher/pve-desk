@@ -67,6 +67,10 @@ _Avoid_: kind (in prose, in UI labels, and in issue titles)
 A Guest marked as a template, which exists to be cloned and cannot be
 started. A Template is a Guest; Home hides it from the list.
 
+**Update**:
+A newer version of a package that a Node reports as pending. A major version
+upgrade of Proxmox VE (8 to 9) is not an Update: the list does not show it.
+
 ### Views
 
 **Home**:

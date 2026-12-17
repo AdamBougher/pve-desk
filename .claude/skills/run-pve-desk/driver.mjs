@@ -69,6 +69,30 @@ const FIXTURES = {
   get_sort: { column: "vmid", desc: false },
   set_sort: null,
   // F11: the live connection's pins. Starts empty; set_pinned is recorded.
+  // F46: one node with updates, one that could not be checked.
+  check_updates: [
+    {
+      node: "pve", error: null, updates: [
+        { package: "pve-manager", old_version: "9.0.1", version: "9.0.3", origin: "Proxmox" },
+        { package: "bash", old_version: "5.2", version: "5.3", origin: "Debian" },
+      ],
+    },
+    { node: "pve2", error: "node is not online", updates: [] },
+  ],
+  node_changelog: { mode: "grouped", sources: [
+    {
+      source: "pve-manager", proxmox: true, urgent: false, from: "9.0.1", to: "9.0.3",
+      packages: ["pve-manager"], unlisted: false, error: null,
+      entries: [{ version: "9.0.3", date: "Mon, 14 Dec 2026", urgency: "medium",
+        changes: '  * fix a thing <img src=x onerror="window.__XSS=1">' }],
+    },
+    {
+      source: "bash", proxmox: false, urgent: true, from: "5.2", to: "5.3",
+      packages: ["bash"], unlisted: false, error: null,
+      entries: [{ version: "5.3", date: null, urgency: "high", changes: "  * security fix" }],
+    },
+  ]},
+  package_changelog: { partial: false, text: "pve-manager (9.3.1) <img src=x onerror=\"window.__XSS=1\">" },
   get_pins: [],
   set_pinned: null,
   list_guests: [
@@ -497,6 +521,51 @@ async function smoke() {
          .querySelectorAll("td.actions button").length`,
     )) === 0,
   );
+
+  console.log("node updates (F46)");
+  await waitUntil(() => visible("#updates-show"), "update notice");
+  const notice = await text("#updates-summary");
+  check("notice names the count and the new version",
+    notice.includes("pve: 2 updates, Proxmox VE 9.0.1 → 9.0.3"), notice);
+  check("a node that was not checked is named", notice.includes("pve2: not checked"), notice);
+  check("changelog is not read until asked",
+    !(await calls()).some((c) => c.cmd === "node_changelog"));
+  await click("#updates-show");
+  await click("#updates-panel section > button");
+  await waitUntil(async () => (await count("#updates details.source")) === 2, "changelog");
+  check("Debian sources are behind one line",
+    (await count("#updates details.other-sources details.source")) === 1);
+  check("urgency shows on the collapsed line",
+    (await text("#updates details.other-sources > summary")).includes("1 high urgency"));
+  check("changelog text is not HTML",
+    (await count("#updates img")) === 0 && (await exec(`return !!window.__XSS`)) === false);
+  await exec(`document.querySelector("#updates details.source").open = true; return true`);
+  console.log("  shot", await shot("updates"));
+  await exec(`window.__FAIL.node_changelog = "needs Sys.Modify"; return true`);
+  await click("#updates-check");
+  await click("#updates-show");
+  await click("#updates-panel section > button");
+  check("a refused changelog says why and keeps the package list",
+    (await text("#updates-panel section")).includes("needs Sys.Modify") &&
+      (await count("#updates-panel li")) === 2);
+  await exec(`delete window.__FAIL.node_changelog; return true`);
+  const grouped = await exec(`return window.__RESPONSES.node_changelog`);
+  await setResponse("node_changelog", { mode: "per_package" });
+  await click("#updates-check");
+  await click("#updates-show");
+  await click("#updates-panel section > button");
+  check("older node: one line per package, Debian behind one",
+    (await count("#updates details.source")) === 2 &&
+      (await count("#updates details.other-sources details.source")) === 1);
+  check("no package changelog is read until opened",
+    !(await calls()).some((c) => c.cmd === "package_changelog"));
+  await exec(`document.querySelector("#updates details.source").open = true; return true`);
+  await waitUntil(async () => (await count("#updates details.source pre")) === 1, "package log");
+  check("opening a package reads it, as text",
+    (await calls()).some((c) => c.cmd === "package_changelog" && c.args.package === "pve-manager") &&
+      (await count("#updates img")) === 0);
+  await setResponse("node_changelog", grouped);
+  await click("#updates-show");
 
   console.log("diff rendering (F22)");
   // Tag two elements from the outside, on the real DOM nodes rather than
