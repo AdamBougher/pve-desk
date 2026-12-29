@@ -6,7 +6,7 @@
 //! macOS calls this file for the shell too, until F42.
 //!
 //! Moved from `commands.rs` by F38 without change. Built and tested by CI on
-//! windows-latest; never run on Windows.
+//! windows-latest. What has been tried on a Windows machine: README.md.
 
 use super::Platform;
 use crate::commands::ADMIN_WEBVIEW;
@@ -108,8 +108,7 @@ impl Platform for Windows {
     }
 
     /// `%LOCALAPPDATA%\Temp` is already per-user and ACL'd to that user,
-    /// which is what this relies on — unverified, since Windows has never
-    /// been run (F17).
+    /// which is what this relies on — unverified (Q41.1, F41).
     fn restrict_dir(_dir: &Path) -> std::io::Result<()> {
         Ok(())
     }
