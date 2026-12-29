@@ -875,6 +875,14 @@ import the cluster CA (Q17.2). Rejected: open the window anyway with a hint
 (a broken window and two messages), and doing F40's pinning now (days, and
 every step needs the laptop).
 
+### A second instance warns, and runs (F50, 2026-12-29)
+**A shared lock on `instance.lock` in the config folder.** Two instances are
+useful for two nodes, so the second one is allowed. The launcher says that
+both use the same saved settings. Each instance holds a shared lock; an
+exclusive try before it shows whether anyone else does. `std::fs::File`
+locks, so no new crate, and the lock goes when the process dies. Rejected:
+`tauri-plugin-single-instance`, which is made to stop the second instance.
+
 ### Release format (2026-10-21)
 **AppImage, plus an Arch package.** AppImage for everyone else: one file, no
 distro assumptions, and Tauri bundles it already. Arch because it is what

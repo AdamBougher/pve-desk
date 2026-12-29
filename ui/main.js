@@ -352,6 +352,13 @@ invoke("has_top_bar")
   })
   .catch(() => {});
 
+// F50: say so when this is not the only instance.
+invoke("other_instance_running")
+  .then((other) => {
+    $("second-instance").hidden = !other;
+  })
+  .catch(() => {});
+
 // F39: Admin is its own window here. A node the system does not trust gets
 // the backend's "import the cluster CA" message instead of a window.
 $("admin").addEventListener("click", async () => {

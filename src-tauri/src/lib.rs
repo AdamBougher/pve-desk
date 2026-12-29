@@ -98,6 +98,7 @@ pub fn run() {
             commands::hide_admin_panel,
             commands::logout,
             commands::has_top_bar,
+            commands::other_instance_running,
             commands::set_status,
         ])
         // F23: the frontend pauses its 30s guest-list poll when the main
@@ -146,6 +147,8 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // F50: before the page can ask.
+            tauri::Manager::manage(app, config::lock_instance());
             // F14: the Linux tab strip; nothing elsewhere.
             Os::install(app.handle());
             // F10: the tray, Show and Quit.

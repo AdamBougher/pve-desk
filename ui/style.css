@@ -235,6 +235,7 @@ label.check { display: flex; align-items: center; gap: 6px; }
 #updates .urgent { color: #d64545; }
 
 /* F16: launcher */
+#second-instance { border: 1px solid #e57000; padding: 6px 10px; }
 #connections { list-style: none; padding: 0; }
 .connection {
   display: grid;

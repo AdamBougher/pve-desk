@@ -11,7 +11,8 @@
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
 
 /// Realms offered by the setup form (DECISIONS.md Q1.3).
 const REALMS: &[&str] = &["pam", "pve"];
@@ -303,6 +304,53 @@ fn path() -> Result<PathBuf> {
     Ok(dir.join("config.toml"))
 }
 
+/// Held for as long as this instance runs (F50). The lock goes away with the
+/// process, also when it is killed.
+pub struct InstanceLock {
+    _file: Option<File>,
+    pub other_running: bool,
+}
+
+/// Lock `instance.lock` in the config folder and say whether another instance
+/// already holds it. An error means no warning: it must not stop the app.
+pub fn lock_instance() -> InstanceLock {
+    let locked = path().ok().and_then(|p| {
+        let dir = p.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        lock_shared(&dir.join("instance.lock")).ok()
+    });
+    match locked {
+        Some((file, other_running)) => InstanceLock {
+            _file: Some(file),
+            other_running,
+        },
+        None => InstanceLock {
+            _file: None,
+            other_running: false,
+        },
+    }
+}
+
+/// Every instance keeps a shared lock, so one still counts after an older one
+/// quits. The exclusive try before it succeeds only when nobody holds one.
+fn lock_shared(file: &Path) -> std::io::Result<(File, bool)> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(file)?;
+    let other_running = match file.try_lock() {
+        Ok(()) => {
+            file.unlock()?;
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(e)) => return Err(e),
+    };
+    file.lock_shared()?;
+    Ok((file, other_running))
+}
+
 pub fn load() -> Result<Option<Config>> {
     let p = path()?;
     if !p.exists() {
@@ -334,6 +382,22 @@ fn render(cfg: &Config) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F50: a second holder is seen, also after the first one has gone.
+    #[test]
+    fn a_later_instance_sees_the_ones_still_running() {
+        let path = std::env::temp_dir().join(format!("pve-desk-lock-{}", std::process::id()));
+        let (first, other) = lock_shared(&path).unwrap();
+        assert!(!other);
+        let (second, other) = lock_shared(&path).unwrap();
+        assert!(other);
+        drop(first);
+        let (third, other) = lock_shared(&path).unwrap();
+        assert!(other);
+        drop((second, third));
+        assert!(!lock_shared(&path).unwrap().1);
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// Deliberately the legacy name: connections written before `HostConfig::id`
     /// existed must still load and resolve.

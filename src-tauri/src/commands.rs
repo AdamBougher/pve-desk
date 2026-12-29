@@ -1017,6 +1017,12 @@ pub fn has_top_bar() -> bool {
     Os::has_top_bar()
 }
 
+/// F50: whether another instance was running when this one started.
+#[tauri::command]
+pub fn other_instance_running(lock: State<'_, config::InstanceLock>) -> bool {
+    lock.other_running
+}
+
 /// Write a status message where it stays visible while Admin covers the
 /// page (F21). On Linux that is the native label beside the tab strip;
 /// elsewhere Admin is its own window and never covers anything, so this

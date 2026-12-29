@@ -35,6 +35,7 @@ const COMMANDS: &[&str] = &[
     "hide_admin_panel",
     "logout",
     "has_top_bar",
+    "other_instance_running",
     "set_status",
 ];
 
