@@ -2026,4 +2026,6 @@ Rejected: the app imports the cluster CA into the user's trust store. It is
 less work, but Windows asks the user to confirm, and the CA is then trusted
 for all sites and programs.
 
-**Not run on Windows yet.** CI compiles it and tests the accept rule.
+**Run on Windows (user report, 2026-12-28):** Admin opened on a node whose CA
+was not imported, so the pinned certificate loads. Not run: a different
+certificate stops (F40). CI compiles the code and tests the accept rule.

@@ -3,12 +3,13 @@
 [![ci](https://github.com/AdamBougher/pve-desk/actions/workflows/ci.yml/badge.svg)](https://github.com/AdamBougher/pve-desk/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/AdamBougher/pve-desk)](https://github.com/AdamBougher/pve-desk/releases)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![platform: Linux](https://img.shields.io/badge/platform-Linux-informational)
+![platform: Linux and Windows](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-informational)
 
-A Linux desktop client for [Proxmox VE](https://www.proxmox.com/en/proxmox-virtual-environment/overview),
+A desktop client for [Proxmox VE](https://www.proxmox.com/en/proxmox-virtual-environment/overview),
 written in Rust with [Tauri 2](https://v2.tauri.app/). It saves your logins,
 lands you on your VMs and containers, and has the Proxmox web UI one tab away
-already signed in — one window, no login form, no browser tab.
+already signed in — no login form, no browser tab. It is made for Linux first,
+and there is also a Windows build.
 
 > Most of the code here was written by an AI model under my direction.
 > See [AI assistance](#ai-assistance) before you point it at a server.
@@ -35,9 +36,9 @@ Windows and wanted the same experience on Linux, so I built one.
   connections can be saved; one is signed in at a time. **Remove** deletes a
   connection and its keyring password together, after asking — log out first,
   since the connection you are signed in to is refused.
-- **One window, two tabs.** An **Admin** / **Home** strip switches between
-  the Proxmox web UI and the local guest list. Admin is greyed out until you
-  connect.
+- **One window, two tabs (Linux).** An **Admin** / **Home** strip switches
+  between the Proxmox web UI and the local guest list. Admin is greyed out
+  until you connect. On Windows, Admin is its own window.
 - **Embedded admin panel, already signed in.** The full Proxmox web UI with
   no login form — the app injects the session ticket as a cookie before the
   page loads. One tab away, not where you land: connecting shows Home.
@@ -86,7 +87,7 @@ Windows and wanted the same experience on Linux, so I built one.
   (Let's Encrypt, Tailscale, your own CA) just works, while Proxmox's
   self-signed default is pinned. An unknown certificate stops the connection
   and shows you the fingerprint before anything is sent. The admin panel's
-  webview pins the same fingerprint.
+  webview pins the same fingerprint, on Linux and on Windows.
 - **Session refresh.** Proxmox tickets last about two hours. A session older
   than ~90 minutes is renewed before the next call, and a ticket the node
   rejects anyway triggers one silent re-login and a retry. If that fails too,
@@ -113,10 +114,13 @@ Honest limits, so you can judge it before installing:
   and hardened (mode 0600, one file per launch, deleted seconds after the
   viewer starts), but `remote-viewer` isn't installed on my machine, so it has
   never actually run. Use the in-panel consoles instead.
-- **Linux only, in practice.** Windows and macOS compile — Windows is built in
-  CI — but neither has ever been run, and where the UI can't be shared, Linux
-  wins: the tab strip is a GTK widget, so elsewhere the admin panel would be a
-  separate window.
+- **Windows is new.** Login, Admin and a VM console in it, the container
+  shell, SSH, a power action, the tray, the saved connection and the pinned
+  certificate were tried on one Windows machine. The rest was not, including
+  Admin with a certificate that differs from the pinned one.
+- **macOS is not supported.** It has never been compiled or run.
+- **Linux wins where the UI differs.** The tab strip is a GTK widget, so on
+  Windows the admin panel is a separate window.
 - **A few paths are unproven**, including the real 90-minute ticket refresh
   (only tested with the threshold lowered to seconds) and running two saved
   connections side by side.
@@ -138,7 +142,10 @@ On the Proxmox side:
   `VM.Console` for SPICE. A read-only account with `VM.Audit` is enough for
   the guest list.
 
-On your desktop:
+On Windows: nothing to set up for the keyring; the password goes to
+Credential Manager. The webview is WebView2.
+
+On a Linux desktop:
 
 - A **Secret Service** keyring running — GNOME Keyring, KWallet, or KeePassXC
   with Secret Service enabled. Without one, the password can't be stored and
@@ -147,14 +154,27 @@ On your desktop:
 
 ## Install
 
+### Windows
+
+Get `pve-desk_<version>_x64-setup.exe` from the
+[latest release](https://github.com/AdamBougher/pve-desk/releases/latest) and
+run it. The installer is not code-signed: if SmartScreen says "Windows
+protected your PC", click **More info**, then **Run anyway**. To check the
+download first, compare the output of this PowerShell command with the
+`.sha256` file:
+
+```powershell
+Get-FileHash .\pve-desk_<version>_x64-setup.exe -Algorithm SHA256
+```
+
 ### AppImage
 
 Grab it from the [latest release](https://github.com/AdamBougher/pve-desk/releases/latest):
 
 ```sh
-chmod +x pve-desk_1.0.1_amd64.AppImage
-sha256sum -c pve-desk_1.0.1_amd64.AppImage.sha256
-./pve-desk_1.0.1_amd64.AppImage
+chmod +x pve-desk_<version>_amd64.AppImage
+sha256sum -c pve-desk_<version>_amd64.AppImage.sha256
+./pve-desk_<version>_amd64.AppImage
 ```
 
 Built by CI on Ubuntu 24.04, so it expects glibc 2.39 or newer (Ubuntu 24.04,
@@ -264,8 +284,8 @@ If you only read one part of this code before trusting it, read
 
 | What                                                        | Where                                                                   |
 | ----------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Settings — host, port, username, realm, pinned fingerprint | `~/.config/pve-desk/config.toml`                                      |
-| Password                                                    | System keyring, service `pve-desk`, one entry per `user@realm@host` |
+| Settings — host, port, username, realm, pinned fingerprint | `~/.config/pve-desk/config.toml`; Windows: `%APPDATA%\pve-desk\config.toml` |
+| Password                                                    | System keyring (Windows: Credential Manager), service `pve-desk`, one entry per `user@realm@host` |
 
 The config file never contains the password.
 
