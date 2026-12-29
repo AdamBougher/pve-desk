@@ -105,6 +105,12 @@ jobs:
           curl -fsSL "$url" | tar -xz -C "$HOME/.cargo/bin" cargo-tauri
           cargo tauri --version
 
+      # The cache restores target/, with the bundles of an earlier version in
+      # it. The steps below expect exactly one.
+      - name: Remove old bundles
+        shell: bash
+        run: rm -rf src-tauri/target/release/bundle
+
       - name: Build AppImage
         # linuxdeploy ships as an AppImage itself and needs FUSE, which CI
         # runners do not have. Extracting instead of mounting is the
@@ -208,6 +214,12 @@ jobs:
           # path, which 7z needs inside its -o switch.
           7z e -y -o"$USERPROFILE/.cargo/bin" "$RUNNER_TEMP/cargo-tauri.zip" cargo-tauri.exe
           cargo tauri --version
+
+      # The cache restores target/, with the bundles of an earlier version in
+      # it. The steps below expect exactly one.
+      - name: Remove old bundles
+        shell: bash
+        run: rm -rf src-tauri/target/release/bundle
 
       # --bundles picks nsis over tauri.conf.json's "targets", which stays
       # appimage so a local `cargo tauri build` on Linux is unchanged. The
