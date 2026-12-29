@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pve-desk</title>
+  <link rel="stylesheet" href="vendor/xterm/xterm.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -142,8 +143,21 @@
     </div>
   </section>
 
+  <!-- F28: a guest's shell, over Home's list. The terminal is xterm.js
+       (ui/vendor/xterm). Rust holds the socket; this page holds no ticket. -->
+  <section id="shell" hidden>
+    <header>
+      <h1 id="shell-title">Shell</h1>
+      <div class="controls"><button id="shell-close">Close</button></div>
+    </header>
+    <p id="shell-message" role="status" hidden></p>
+    <div id="shell-term"></div>
+  </section>
+
   </div>
 
+  <script src="vendor/xterm/xterm.js"></script>
+  <script src="vendor/xterm/addon-fit.js"></script>
   <script src="main.js"></script>
 </body>
 </html>
