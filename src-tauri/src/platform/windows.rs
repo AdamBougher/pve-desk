@@ -1,7 +1,7 @@
 //! Windows: Admin is its own window, as before F14. Tabs are Linux-only
 //! because the native strip they need is a GTK widget; a child webview with
 //! no way to switch back would be worse than a separate window. No top bar,
-//! no native status label, no certificate pinning yet (F40).
+//! no native status label. Certificate pinning through WebView2 (F40).
 //!
 //! macOS calls this file for the shell too, until F42.
 //!
@@ -62,12 +62,25 @@ impl Platform for Windows {
     /// The page greys its own buttons; there are no native ones.
     fn set_admin_enabled(_app: &AppHandle, _enabled: bool) {}
 
-    /// No pinning yet (F40): the node's certificate must be valid against
-    /// the OS trust store (Q17.2). WebView2 would show its own error page.
+    /// WebView2 reports a certificate error, and `pinning` accepts only the
+    /// pinned certificate (F40). macOS does not call this (`macos.rs`).
     fn admin_needs_os_trust() -> bool {
-        true
+        false
     }
 
+    #[cfg(windows)]
+    fn attach(
+        webview: &Webview,
+        app: AppHandle,
+        entry: String,
+        hostname: String,
+        target: Url,
+    ) -> Result<()> {
+        pinning::attach(webview, app, entry, hostname, target)
+    }
+
+    // This file also builds on macOS, which has its own `attach`.
+    #[cfg(not(windows))]
     fn attach(
         webview: &Webview,
         _app: AppHandle,
@@ -118,5 +131,142 @@ impl Platform for Windows {
     #[cfg(not(windows))]
     async fn ssh_agent() -> Option<super::SshAgent> {
         None
+    }
+}
+
+/// F40: certificate pinning for the Admin window.
+#[cfg(windows)]
+mod pinning {
+    use crate::api;
+    use crate::config;
+    use crate::error::Result;
+    use tauri::{AppHandle, Emitter, Url, Webview};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2ServerCertificateErrorDetectedEventArgs, ICoreWebView2_14,
+        COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
+        COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL,
+    };
+    use webview2_com::{take_pwstr, ServerCertificateErrorDetectedEventHandler};
+    use windows_core::{Interface, HSTRING, PWSTR};
+
+    /// Register the certificate check, then load `target`. If the check
+    /// cannot be registered, nothing loads.
+    ///
+    /// WebView2 raises the event only for a certificate that Windows does not
+    /// trust. "Always allow" is remembered for this host and this certificate
+    /// for the WebView2 session, so another certificate raises it again.
+    pub fn attach(
+        webview: &Webview,
+        app: AppHandle,
+        entry: String,
+        hostname: String,
+        target: Url,
+    ) -> Result<()> {
+        webview.with_webview(move |platform| {
+            let failed = app.clone();
+            // SAFETY: COM calls on the thread that owns the webview, which is
+            // where `with_webview` runs this closure.
+            let result = unsafe {
+                (|| -> windows_core::Result<()> {
+                    let core = platform.controller().CoreWebView2()?;
+                    let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(
+                        move |_, args| {
+                            if let Some(args) = args {
+                                decide(&app, &entry, &hostname, &args)?;
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let mut token = 0;
+                    core.cast::<ICoreWebView2_14>()?
+                        .add_ServerCertificateErrorDetected(&handler, &mut token)?;
+                    core.Navigate(&HSTRING::from(target.as_str()))
+                })()
+            };
+            if let Err(e) = result {
+                let _ = failed.emit(
+                    "admin-cert",
+                    format!("cannot check the node certificate, so nothing was loaded: {e}"),
+                );
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Allow the pinned certificate for this connection's host; cancel
+    /// everything else. CANCEL is set first, so an early return refuses.
+    unsafe fn decide(
+        app: &AppHandle,
+        entry: &str,
+        hostname: &str,
+        args: &ICoreWebView2ServerCertificateErrorDetectedEventArgs,
+    ) -> windows_core::Result<()> {
+        args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)?;
+
+        let mut uri = PWSTR::null();
+        args.RequestUri(&mut uri)?;
+        let host = Url::parse(&take_pwstr(uri))
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string));
+        let mut pem = PWSTR::null();
+        args.ServerCertificate()?.ToPemEncoding(&mut pem)?;
+        let seen = api::pem_fingerprint(&take_pwstr(pem));
+        let pinned = config::load()
+            .ok()
+            .flatten()
+            .and_then(|c| c.host(entry).ok()?.cert_fingerprint.clone());
+
+        if super::accepts(
+            hostname,
+            host.as_deref(),
+            pinned.as_deref(),
+            seen.as_deref(),
+        ) {
+            args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW)?;
+        } else {
+            let _ = app.emit(
+                "admin-cert",
+                format!(
+                    "REFUSED: node certificate is {}, expected {}. Not loading the admin panel.",
+                    seen.as_deref().unwrap_or("unreadable"),
+                    pinned.as_deref().unwrap_or("none pinned"),
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Whether Admin may accept a certificate Windows does not trust: the request
+/// is for the connection's own host, and the certificate is the pinned one.
+/// With nothing pinned the answer is no, because login pins every certificate
+/// the OS does not vouch for.
+#[cfg(any(windows, test))]
+fn accepts(hostname: &str, host: Option<&str>, pinned: Option<&str>, seen: Option<&str>) -> bool {
+    host.is_some_and(|h| {
+        h.trim_matches(['[', ']'])
+            .eq_ignore_ascii_case(hostname.trim_matches(['[', ']']))
+    }) && pinned.is_some()
+        && pinned == seen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepts;
+
+    #[test]
+    fn only_the_pinned_certificate_on_the_right_host_is_accepted() {
+        let ok = |host, pinned, seen| accepts("node.lan", host, pinned, seen);
+        assert!(ok(Some("NODE.lan"), Some("aa"), Some("aa")));
+        assert!(!ok(Some("node.lan"), Some("aa"), Some("bb")));
+        assert!(!ok(Some("other.lan"), Some("aa"), Some("aa")));
+        assert!(!ok(Some("node.lan"), None, None));
+        assert!(!ok(None, Some("aa"), Some("aa")));
+        assert!(accepts(
+            "fe80::1",
+            Some("[fe80::1]"),
+            Some("aa"),
+            Some("aa")
+        ));
     }
 }

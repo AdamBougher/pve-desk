@@ -1,6 +1,6 @@
 [package]
 name = "pve-desk"
-version = "1.2.11"
+version = "1.2.13"
 edition = "2021"
 description = "Desktop client for Proxmox VE"
 license = "MIT"
@@ -55,6 +55,10 @@ gtk = "0.18"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+# F40: the WebView2 certificate event. Both are already in the tree via wry,
+# and the versions must match its own or the COM types do not unify.
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

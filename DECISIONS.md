@@ -2007,3 +2007,23 @@ the container shell, and they work. Only worth revisiting as part of F15.
 - Two nodes in the cluster. Account is `root@pam`.
 - Desktop: KDE Plasma on Wayland, NVIDIA proprietary driver, AMD iGPU present
   but not driving displays.
+
+### Windows pins the certificate in Admin (F40, 2026-12-29)
+**WebView2's `ServerCertificateErrorDetected` (`ICoreWebView2_14`).** The
+handler allows a certificate only if the request is for the connection's host
+and the certificate's SHA-256 equals the saved fingerprint. All other cases
+are cancelled, also "nothing pinned": login pins each certificate that
+Windows does not trust, so Admin does not pin on first sight as Linux does.
+`ALWAYS_ALLOW` is cached for that host and certificate for the WebView2
+session (Microsoft's documentation). If the handler cannot be registered (an
+old runtime), nothing loads.
+
+New direct dependencies: `webview2-com` and `windows-core`, both already in
+the tree through wry. This replaces F39's "Admin needs the CA import" on
+Windows. macOS keeps that rule (F42).
+
+Rejected: the app imports the cluster CA into the user's trust store. It is
+less work, but Windows asks the user to confirm, and the CA is then trusted
+for all sites and programs.
+
+**Not run on Windows yet.** CI compiles it and tests the accept rule.

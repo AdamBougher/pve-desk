@@ -203,7 +203,10 @@ jobs:
           set -euo pipefail
           url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v${TAURI_CLI_VERSION}/cargo-tauri-x86_64-pc-windows-msvc.zip"
           curl -fsSL -o "$RUNNER_TEMP/cargo-tauri.zip" "$url"
-          unzip -o "$RUNNER_TEMP/cargo-tauri.zip" cargo-tauri.exe -d "$HOME/.cargo/bin"
+          # 7z, not unzip: the runner's Git Bash stopped finding unzip
+          # (v1.2.6 shipped with no installer). USERPROFILE is a Windows
+          # path, which 7z needs inside its -o switch.
+          7z e -y -o"$USERPROFILE/.cargo/bin" "$RUNNER_TEMP/cargo-tauri.zip" cargo-tauri.exe
           cargo tauri --version
 
       # --bundles picks nsis over tauri.conf.json's "targets", which stays
