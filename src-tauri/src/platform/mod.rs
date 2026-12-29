@@ -7,7 +7,8 @@
 //!
 //! - `linux.rs`   — the native GTK tab strip, Admin as a child webview,
 //!   WebKitGTK certificate pinning (F14, F21, F33).
-//! - `windows.rs` — Admin as its own window, no tab strip, no pinning (F39).
+//! - `windows.rs` — Admin as its own window, no tab strip, WebView2
+//!   certificate pinning (F39, F40).
 //! - `macos.rs`   — the Windows shell for now (until F42), the unix `.vv`
 //!   file.
 
@@ -69,7 +70,7 @@ pub trait Platform {
     // --- CertPinning ----------------------------------------------------
 
     /// The Admin webview can load only a node the OS trust store vouches
-    /// for: it has no pinning of its own (F39; F40 adds it on Windows).
+    /// for: it has no pinning of its own (macOS, until F42).
     fn admin_needs_os_trust() -> bool;
 
     /// Load `target` in the Admin webview, with this OS's certificate

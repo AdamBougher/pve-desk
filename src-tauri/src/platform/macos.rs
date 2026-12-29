@@ -48,18 +48,20 @@ impl Platform for MacOs {
         Windows::set_admin_enabled(app, enabled);
     }
 
+    /// No pinning on macOS yet (F42).
     fn admin_needs_os_trust() -> bool {
-        Windows::admin_needs_os_trust()
+        true
     }
 
     fn attach(
         webview: &Webview,
-        app: AppHandle,
-        entry: String,
-        hostname: String,
+        _app: AppHandle,
+        _entry: String,
+        _hostname: String,
         target: Url,
     ) -> Result<()> {
-        Windows::attach(webview, app, entry, hostname, target)
+        webview.navigate(target)?;
+        Ok(())
     }
 
     /// virt-viewer comes from a package manager with no fixed path, so let
