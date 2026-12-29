@@ -37,6 +37,7 @@
     "allow-hide-admin-panel",
     "allow-logout",
     "allow-has-top-bar",
+    "allow-other-instance-running",
     "allow-set-status"
   ]
 }

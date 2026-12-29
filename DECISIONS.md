@@ -875,6 +875,14 @@ import the cluster CA (Q17.2). Rejected: open the window anyway with a hint
 (a broken window and two messages), and doing F40's pinning now (days, and
 every step needs the laptop).
 
+### A second instance warns, and runs (F50, 2026-12-29)
+**A shared lock on `instance.lock` in the config folder.** Two instances are
+useful for two nodes, so the second one is allowed. The launcher says that
+both use the same saved settings. Each instance holds a shared lock; an
+exclusive try before it shows whether anyone else does. `std::fs::File`
+locks, so no new crate, and the lock goes when the process dies. Rejected:
+`tauri-plugin-single-instance`, which is made to stop the second instance.
+
 ### Release format (2026-10-21)
 **AppImage, plus an Arch package.** AppImage for everyone else: one file, no
 distro assumptions, and Tauri bundles it already. Arch because it is what
@@ -2056,6 +2064,14 @@ Windows. macOS keeps that rule (F42).
 Rejected: the app imports the cluster CA into the user's trust store. It is
 less work, but Windows asks the user to confirm, and the CA is then trusted
 for all sites and programs.
+
+**A refused node closes the Admin window (2026-12-29).** The first run on
+Windows showed `REFUSED` in Home and left a blank Admin window. The handler
+now destroys that window when the refused request is for the connection's
+host. `destroy`, not `close`, so the next Admin click builds a new webview.
+No decision prompt in Admin: the prompt is part of login. Rejected: keep the
+window hidden until the page loads, which needs a second signal for "loaded"
+and can leave a window that never shows.
 
 **Run on Windows (user report, 2026-12-28):** Admin opened on a node whose CA
 was not imported, so the pinned certificate loads. Not run: a different

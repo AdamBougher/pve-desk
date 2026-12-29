@@ -139,7 +139,7 @@ mod pinning {
     use crate::api;
     use crate::config;
     use crate::error::Result;
-    use tauri::{AppHandle, Emitter, Url, Webview};
+    use tauri::{AppHandle, Emitter, Manager, Url, Webview};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2ServerCertificateErrorDetectedEventArgs, ICoreWebView2_14,
         COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
@@ -231,9 +231,35 @@ mod pinning {
                     pinned.as_deref().unwrap_or("none pinned"),
                 ),
             );
+            // A refused node leaves only a blank window, so close it. A
+            // refused request to another host leaves the panel open.
+            if super::same_host(hostname, host.as_deref()) {
+                close_admin(app);
+            }
         }
         Ok(())
     }
+
+    /// Destroy the Admin window, so that the next Admin click builds a new
+    /// one. From another task: the caller is inside this window's own
+    /// WebView2 event, which must return first.
+    fn close_admin(app: &AppHandle) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(window) = app.get_webview_window(crate::commands::ADMIN_WEBVIEW) {
+                let _ = window.destroy();
+            }
+        });
+    }
+}
+
+/// Whether a request is for the connection's own host.
+#[cfg(any(windows, test))]
+fn same_host(hostname: &str, host: Option<&str>) -> bool {
+    host.is_some_and(|h| {
+        h.trim_matches(['[', ']'])
+            .eq_ignore_ascii_case(hostname.trim_matches(['[', ']']))
+    })
 }
 
 /// Whether Admin may accept a certificate Windows does not trust: the request
@@ -242,11 +268,7 @@ mod pinning {
 /// the OS does not vouch for.
 #[cfg(any(windows, test))]
 fn accepts(hostname: &str, host: Option<&str>, pinned: Option<&str>, seen: Option<&str>) -> bool {
-    host.is_some_and(|h| {
-        h.trim_matches(['[', ']'])
-            .eq_ignore_ascii_case(hostname.trim_matches(['[', ']']))
-    }) && pinned.is_some()
-        && pinned == seen
+    same_host(hostname, host) && pinned.is_some() && pinned == seen
 }
 
 #[cfg(test)]
