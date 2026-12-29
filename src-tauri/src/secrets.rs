@@ -33,3 +33,33 @@ pub fn delete_password(userid: &str, host: &str) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
+
+/// A VM's SSH password or key passphrase (F48), kept only if the user asked
+/// for that. One entry per connection, VM and user.
+fn ssh_entry(connection: &str, vmid: u32, user: &str) -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new(
+        SERVICE,
+        &format!("ssh:{connection}:{vmid}:{user}"),
+    )?)
+}
+
+pub fn set_ssh_secret(connection: &str, vmid: u32, user: &str, secret: &str) -> Result<()> {
+    ssh_entry(connection, vmid, user)?.set_password(secret)?;
+    Ok(())
+}
+
+/// `None` when nothing is saved.
+pub fn get_ssh_secret(connection: &str, vmid: u32, user: &str) -> Result<Option<String>> {
+    match ssh_entry(connection, vmid, user)?.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn delete_ssh_secret(connection: &str, vmid: u32, user: &str) -> Result<()> {
+    match ssh_entry(connection, vmid, user)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}

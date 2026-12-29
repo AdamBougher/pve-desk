@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-spice"
+description = "Enables the open_spice command without any pre-configured scope."
+commands.allow = ["open_spice"]
+
+[[permission]]
+identifier = "deny-open-spice"
+description = "Denies the open_spice command without any pre-configured scope."
+commands.deny = ["open_spice"]

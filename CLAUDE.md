@@ -53,6 +53,7 @@ Change these only after you ask me:
 `api.rs` the Proxmox client and certificate verifier; `config.rs`
 `~/.config/pve-desk/config.toml` (no secrets); `secrets.rs` the keyring;
 `spice.rs` the `.vv` file and `remote-viewer`; `tray.rs` the tray;
+`shell.rs` the open shells (F28), `ssh.rs` the SSH session to a VM (F48);
 `platform/` everything that differs per OS: a trait in `mod.rs`, one file
 per OS (`linux.rs`, `windows.rs`, `macos.rs`), so other modules carry no
 `cfg(target_os)`;
@@ -63,6 +64,8 @@ per OS (`linux.rs`, `windows.rs`, `macos.rs`), so other modules carry no
 These protect the user's credentials and server. They apply to every change:
 
 - **Password**: it goes only to the keyring and the login request body.
+  A VM's SSH password or key passphrase (F48) goes only to the keyring and the
+  SSH login, and to the keyring only if the user ticks Remember.
   Logs, the config file, error strings and any file on disk never contain it.
 - **TLS**: every connection is verified by `PinnedVerifier` in `api.rs`:
   valid against the OS trust store, or equal to the pinned fingerprint. An

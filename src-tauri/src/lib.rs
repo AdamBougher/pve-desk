@@ -19,6 +19,7 @@ mod platform;
 mod secrets;
 mod shell;
 mod spice;
+mod ssh;
 mod tray;
 
 use platform::{Os, Platform};
@@ -84,9 +85,14 @@ pub fn run() {
             commands::node_changelog,
             commands::package_changelog,
             commands::shell_open,
+            commands::ssh_defaults,
+            commands::ssh_open,
+            commands::ssh_forget,
             commands::shell_write,
             commands::shell_resize,
             commands::shell_close,
+            commands::shell_window,
+            commands::close_shell_window,
             commands::open_spice,
             commands::open_admin_panel,
             commands::hide_admin_panel,
@@ -107,6 +113,14 @@ pub fn run() {
         // nothing is watching". No platform cfg: Focused(bool) is real on
         // every desktop target, unlike the GTK-only tab strip.
         .on_window_event(|window, event| {
+            // F48: a shell window that closes ends its shell.
+            if window.label().starts_with(commands::SHELL_WINDOW) {
+                if let tauri::WindowEvent::Destroyed = event {
+                    let app = tauri::Manager::app_handle(window);
+                    tauri::Manager::state::<shell::Shells>(app).close_owned(window.label());
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
@@ -140,4 +154,72 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running pve-desk");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    /// The `"..."` strings between `start` and the next `end`.
+    fn quoted(text: &str, start: &str, end: &str) -> BTreeSet<String> {
+        let from = text.find(start).expect(start) + start.len();
+        let block = &text[from..from + text[from..].find(end).expect(end)];
+        block
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn allowed(capability: &str) -> BTreeSet<String> {
+        let json: serde_json::Value = serde_json::from_str(capability).unwrap();
+        json["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.as_str()?.strip_prefix("allow-"))
+            .map(|p| p.replace('-', "_"))
+            .collect()
+    }
+
+    /// F48: with an app manifest, a command missing from `build.rs` or from
+    /// a capability fails only at run time, in the page. This catches it.
+    #[test]
+    fn the_command_lists_agree() {
+        let listed = quoted(include_str!("../build.rs"), "const COMMANDS", "];");
+        let handler: BTreeSet<String> = {
+            let lib = include_str!("lib.rs");
+            let from = lib.find("generate_handler![").unwrap();
+            let block = &lib[from..from + lib[from..].find("])").unwrap()];
+            block
+                .split("commands::")
+                .skip(1)
+                .map(|s| s.split(',').next().unwrap().trim().to_string())
+                .collect()
+        };
+        assert_eq!(listed, handler, "build.rs and generate_handler! differ");
+
+        // The main page may call everything but a shell window's own Close.
+        let main = allowed(include_str!("../capabilities/default.json"));
+        let mut expected = listed.clone();
+        expected.remove("close_shell_window");
+        assert_eq!(main, expected, "capabilities/default.json");
+
+        // A shell window gets the shell commands and nothing else.
+        let shell = allowed(include_str!("../capabilities/shell.json"));
+        let only: BTreeSet<String> = [
+            "shell_open",
+            "ssh_defaults",
+            "ssh_open",
+            "ssh_forget",
+            "shell_write",
+            "shell_resize",
+            "shell_close",
+            "close_shell_window",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(shell, only, "capabilities/shell.json");
+    }
 }

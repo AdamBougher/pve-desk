@@ -80,6 +80,66 @@ pub struct HostConfig {
     /// only them (Q10.1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<u32>,
+    /// How to reach each VM over SSH (F48). Per connection, like the pins.
+    /// Holds no secret: a password or passphrase lives in the keyring.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh: Vec<GuestSsh>,
+}
+
+/// One VM's SSH details (F48).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuestSsh {
+    pub vmid: u32,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub user: String,
+    /// Path of a private key file. The key stays where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+    /// SHA256 fingerprint of the VM's host key, as `ssh` prints it, pinned
+    /// on first use for this `host` and `port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl GuestSsh {
+    /// What a person typed into the form, checked before it is saved or used.
+    /// A host is a name or an address; a user is one word.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |what: &str| Err(Error::Config(format!("not a valid SSH {what}")));
+        let host_ok = !self.host.is_empty()
+            && self.host.len() <= 253
+            && self
+                .host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'));
+        if !host_ok {
+            return bad("address");
+        }
+        if self.port == 0 {
+            return bad("port");
+        }
+        let user_ok = !self.user.is_empty()
+            && self.user.len() <= 64
+            && !self
+                .user
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control());
+        if !user_ok {
+            return bad("user name");
+        }
+        if let Some(key) = &self.key_file {
+            if key.is_empty() || key.contains('\0') {
+                return bad("key file path");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_port() -> u16 {
@@ -124,6 +184,9 @@ impl Config {
             Some(existing) => {
                 if host.pinned.is_empty() {
                     host.pinned = std::mem::take(&mut existing.pinned);
+                }
+                if host.ssh.is_empty() {
+                    host.ssh = std::mem::take(&mut existing.ssh);
                 }
                 *existing = host;
             }
@@ -170,6 +233,29 @@ impl HostConfig {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The SSH details saved for one VM (F48).
+    pub fn ssh_for(&self, vmid: u32) -> Option<&GuestSsh> {
+        self.ssh.iter().find(|s| s.vmid == vmid)
+    }
+
+    /// Save one VM's SSH details, replacing the old ones. The list stays
+    /// sorted and holds each vmid once.
+    pub fn set_ssh(&mut self, entry: GuestSsh) {
+        match self.ssh.binary_search_by_key(&entry.vmid, |s| s.vmid) {
+            Ok(at) => self.ssh[at] = entry,
+            Err(at) => self.ssh.insert(at, entry),
+        }
+    }
+
+    /// Forget the pinned host key of one VM, so the next connect asks
+    /// again. Returns whether there was one.
+    pub fn forget_ssh_key(&mut self, vmid: u32) -> bool {
+        match self.ssh.iter_mut().find(|s| s.vmid == vmid) {
+            Some(s) => s.host_key.take().is_some(),
+            None => false,
         }
     }
 
@@ -260,7 +346,99 @@ mod tests {
             realm: "pam".into(),
             cert_fingerprint: None,
             pinned: Vec::new(),
+            ssh: Vec::new(),
         }
+    }
+
+    fn guest_ssh(vmid: u32) -> GuestSsh {
+        GuestSsh {
+            vmid,
+            host: "192.168.1.50".into(),
+            port: 22,
+            user: "adam".into(),
+            key_file: None,
+            host_key: None,
+        }
+    }
+
+    /// F48: the SSH details round-trip, hold no secret, and stay sorted.
+    #[test]
+    fn ssh_details_round_trip_in_order() {
+        let mut h = host();
+        let mut b = guest_ssh(205);
+        b.key_file = Some("/home/adam/.ssh/id_ed25519".into());
+        b.host_key = Some("SHA256:abc".into());
+        h.set_ssh(b);
+        h.set_ssh(guest_ssh(101));
+        let mut again = guest_ssh(205);
+        again.user = "root".into();
+        h.set_ssh(again);
+        assert_eq!(h.ssh.iter().map(|s| s.vmid).collect::<Vec<_>>(), [101, 205]);
+        assert_eq!(h.ssh_for(205).unwrap().user, "root");
+        assert_eq!(h.ssh_for(205).unwrap().host_key, None, "replaced whole");
+        let cfg = Config::single(h);
+        let text = render(&cfg).unwrap();
+        assert!(!text.to_lowercase().contains("password"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            back.host("main").unwrap().ssh,
+            cfg.host("main").unwrap().ssh
+        );
+    }
+
+    /// A file written before F48 has no `ssh` key and must load with none,
+    /// and render without one.
+    #[test]
+    fn a_file_without_ssh_details_loads_and_stays_without() {
+        let cfg = Config::single(host());
+        assert!(cfg.hosts[0].ssh.is_empty());
+        assert!(!render(&cfg).unwrap().contains("ssh"));
+    }
+
+    #[test]
+    fn forgetting_a_host_key_keeps_the_rest() {
+        let mut h = host();
+        let mut s = guest_ssh(101);
+        s.host_key = Some("SHA256:abc".into());
+        h.set_ssh(s);
+        assert!(h.forget_ssh_key(101));
+        assert!(!h.forget_ssh_key(101), "nothing left to forget");
+        assert!(!h.forget_ssh_key(999));
+        assert_eq!(h.ssh_for(101).unwrap().user, "adam");
+    }
+
+    #[test]
+    fn re_adding_a_connection_keeps_its_ssh_details() {
+        let mut h = host();
+        h.set_ssh(guest_ssh(101));
+        let mut cfg = Config::single(h);
+        cfg.upsert_host(host());
+        assert_eq!(cfg.host("main").unwrap().ssh.len(), 1);
+    }
+
+    #[test]
+    fn ssh_fields_are_checked() {
+        assert!(guest_ssh(1).validate().is_ok());
+        let mut s = guest_ssh(1);
+        s.host = "fe80::1%eth0".into();
+        assert!(s.validate().is_ok());
+        for bad_host in ["", "a b", "host;rm", "-o ProxyCommand=x", "a/b", "ho\nst"] {
+            let mut s = guest_ssh(1);
+            s.host = bad_host.into();
+            assert!(s.validate().is_err(), "{bad_host:?} was accepted");
+        }
+        for bad_user in ["", "two words", "a\tb"] {
+            let mut s = guest_ssh(1);
+            s.user = bad_user.into();
+            assert!(s.validate().is_err(), "{bad_user:?} was accepted");
+        }
+        let mut s = guest_ssh(1);
+        s.port = 0;
+        assert!(s.validate().is_err());
+        s.port = 22;
+        s.key_file = Some(String::new());
+        assert!(s.validate().is_err());
     }
 
     /// Also guards the TOML ordering rule: scalars must come before `[[hosts]]`,

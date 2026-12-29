@@ -2,6 +2,41 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissions for the local UI webview only. Scoped by webview label, NOT by window: a window-scoped capability applies to every webview in that window, which would grant these permissions to the admin panel's webview (F14) now that it lives in the main window. The admin webview is deliberately unnamed here.",
-  "webviews": ["main"],
-  "permissions": ["core:default"]
+  "webviews": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-list-connections",
+    "allow-probe-connection",
+    "allow-add-connection",
+    "allow-connect",
+    "allow-remove-connection",
+    "allow-list-guests",
+    "allow-get-sort",
+    "allow-set-sort",
+    "allow-get-pins",
+    "allow-set-pinned",
+    "allow-power-action",
+    "allow-guest-options",
+    "allow-guest-tasks",
+    "allow-task-log",
+    "allow-check-updates",
+    "allow-node-changelog",
+    "allow-package-changelog",
+    "allow-shell-open",
+    "allow-ssh-defaults",
+    "allow-ssh-open",
+    "allow-ssh-forget",
+    "allow-shell-write",
+    "allow-shell-resize",
+    "allow-shell-close",
+    "allow-shell-window",
+    "allow-open-spice",
+    "allow-open-admin-panel",
+    "allow-hide-admin-panel",
+    "allow-logout",
+    "allow-has-top-bar",
+    "allow-set-status"
+  ]
 }

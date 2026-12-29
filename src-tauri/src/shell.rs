@@ -4,11 +4,16 @@
 //! channel and sends keys and sizes through commands. `api.rs` opens the
 //! socket and logs in; this module runs it until the shell ends.
 //!
-//! The messages are the node's `termproxy` protocol (DECISIONS.md, F28):
-//! keys are `0:<byte length>:<data>`, a resize is `1:<cols>:<rows>:` and `2`
-//! is a keep-alive.
+//! A shell runs over one of two links (`Link`): the node's websocket
+//! (`termproxy`, F28) or an SSH session to the VM (`ssh.rs`, F48). Everything
+//! after the link is the same: the channel, the keep-alive, closing.
+//!
+//! The websocket messages are the node's `termproxy` protocol (DECISIONS.md,
+//! F28): keys are `0:<byte length>:<data>`, a resize is `1:<cols>:<rows>:`
+//! and `2` is a keep-alive.
 
 use crate::api::ShellSocket;
+use crate::ssh::SshLink;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -26,6 +31,84 @@ const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
 
 /// The most keys one write may carry. A paste is cut by the page.
 pub const MAX_WRITE: usize = 1 << 20;
+
+/// What a link produced.
+pub enum Event {
+    /// Terminal bytes for the page.
+    Data(Vec<u8>),
+    /// A message that is not output (a ping).
+    Skip,
+    /// The link ended, with the reason to show.
+    End(String),
+}
+
+/// The thing a shell talks to.
+pub enum Link {
+    Ws(Box<ShellSocket>),
+    Ssh(SshLink),
+}
+
+impl Link {
+    /// Output that came with the node's `OK`, before the first read.
+    fn first(&mut self) -> Vec<u8> {
+        match self {
+            Link::Ws(socket) => std::mem::take(&mut socket.first),
+            Link::Ssh(_) => Vec::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Event {
+        match self {
+            Link::Ws(socket) => match socket.ws.next().await {
+                Some(Ok(Message::Binary(b))) => Event::Data(b.to_vec()),
+                Some(Ok(Message::Text(t))) => Event::Data(t.as_bytes().to_vec()),
+                Some(Ok(Message::Close(_))) | None => Event::End("the shell ended".to_string()),
+                // Pings are answered by the library.
+                Some(Ok(_)) => Event::Skip,
+                Some(Err(e)) => Event::End(format!("the connection to the node was lost: {e}")),
+            },
+            Link::Ssh(link) => link.next().await,
+        }
+    }
+
+    async fn input(&mut self, data: &str) -> bool {
+        match self {
+            Link::Ws(socket) => socket
+                .ws
+                .send(Message::text(input_frame(data)))
+                .await
+                .is_ok(),
+            Link::Ssh(link) => link.input(data).await,
+        }
+    }
+
+    async fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        match self {
+            Link::Ws(socket) => socket
+                .ws
+                .send(Message::text(resize_frame(cols, rows)))
+                .await
+                .is_ok(),
+            Link::Ssh(link) => link.resize(cols, rows).await,
+        }
+    }
+
+    async fn keepalive(&mut self) -> bool {
+        match self {
+            Link::Ws(socket) => socket.ws.send(Message::text(KEEPALIVE)).await.is_ok(),
+            Link::Ssh(link) => link.keepalive().await,
+        }
+    }
+
+    async fn close(&mut self) {
+        match self {
+            Link::Ws(socket) => {
+                let _ = socket.ws.close(None).await;
+            }
+            Link::Ssh(link) => link.close().await,
+        }
+    }
+}
 
 /// Keys as the node reads them. The length is in bytes, not characters.
 fn input_frame(data: &str) -> String {
@@ -49,49 +132,77 @@ struct Closed {
     reason: String,
 }
 
+/// One open shell: where its commands go, and the webview that owns it.
+struct Open {
+    tx: mpsc::UnboundedSender<Cmd>,
+    owner: String,
+}
+
 /// The open shells. Tauri-managed state, apart from `AppState` (Q28.6).
+///
+/// Each shell belongs to the webview that opened it (F48: the inline shell
+/// in "main", or a shell window "shell-N"). A webview holds one shell at a
+/// time, and only the owner can type into, resize or close it.
 #[derive(Default)]
 pub struct Shells {
     next: AtomicU32,
-    open: Mutex<HashMap<u32, mpsc::UnboundedSender<Cmd>>>,
+    open: Mutex<HashMap<u32, Open>>,
 }
 
 impl Shells {
-    /// Run a shell until it ends. Opening one closes the one before it: Home
-    /// shows one at a time.
-    pub fn start(&self, app: AppHandle, socket: ShellSocket, on_data: Channel) -> u32 {
-        self.close_all();
+    /// Run a shell until it ends. Opening one closes the one its webview had
+    /// before.
+    pub fn start(&self, app: AppHandle, owner: &str, link: Link, on_data: Channel) -> u32 {
+        self.close_owned(owner);
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::unbounded_channel();
-        self.open.lock().unwrap().insert(id, tx);
-        tauri::async_runtime::spawn(run(app, id, socket, rx, on_data));
+        self.open.lock().unwrap().insert(
+            id,
+            Open {
+                tx,
+                owner: owner.to_string(),
+            },
+        );
+        tauri::async_runtime::spawn(run(app, id, link, rx, on_data));
         id
     }
 
-    fn send(&self, id: u32, cmd: Cmd) {
+    fn send(&self, owner: &str, id: u32, cmd: Cmd) {
         // A shell that ended a moment ago is not an error: its keys are late.
-        if let Some(tx) = self.open.lock().unwrap().get(&id) {
-            let _ = tx.send(cmd);
+        // Another webview's shell is treated the same: it is not there.
+        if let Some(open) = self.open.lock().unwrap().get(&id) {
+            if open.owner == owner {
+                let _ = open.tx.send(cmd);
+            }
         }
     }
 
-    pub fn write(&self, id: u32, data: String) {
-        self.send(id, Cmd::Input(data));
+    pub fn write(&self, owner: &str, id: u32, data: String) {
+        self.send(owner, id, Cmd::Input(data));
     }
 
-    pub fn resize(&self, id: u32, cols: u16, rows: u16) {
-        self.send(id, Cmd::Resize(cols, rows));
+    pub fn resize(&self, owner: &str, id: u32, cols: u16, rows: u16) {
+        self.send(owner, id, Cmd::Resize(cols, rows));
     }
 
-    pub fn close(&self, id: u32) {
-        self.send(id, Cmd::Close);
+    pub fn close(&self, owner: &str, id: u32) {
+        self.send(owner, id, Cmd::Close);
+    }
+
+    /// The shells of one webview: its window closed, or it opens another.
+    pub fn close_owned(&self, owner: &str) {
+        for open in self.open.lock().unwrap().values() {
+            if open.owner == owner {
+                let _ = open.tx.send(Cmd::Close);
+            }
+        }
     }
 
     /// Logout and a lost session end every shell: a shell must not outlive
     /// the session that opened it.
     pub fn close_all(&self) {
-        for tx in self.open.lock().unwrap().values() {
-            let _ = tx.send(Cmd::Close);
+        for open in self.open.lock().unwrap().values() {
+            let _ = open.tx.send(Cmd::Close);
         }
     }
 
@@ -103,48 +214,45 @@ impl Shells {
 async fn run(
     app: AppHandle,
     id: u32,
-    socket: ShellSocket,
+    mut link: Link,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     on_data: Channel,
 ) {
-    let mut ws = socket.ws;
-    if !socket.first.is_empty() {
-        let _ = on_data.send(InvokeResponseBody::Raw(socket.first));
+    let first = link.first();
+    if !first.is_empty() {
+        let _ = on_data.send(InvokeResponseBody::Raw(first));
     }
     let mut keepalive = tokio::time::interval(KEEPALIVE_EVERY);
+    let lost = "the connection was lost".to_string();
     let reason = loop {
         tokio::select! {
-            msg = ws.next() => {
-                let bytes = match msg {
-                    Some(Ok(Message::Binary(b))) => b.to_vec(),
-                    Some(Ok(Message::Text(t))) => t.as_bytes().to_vec(),
-                    Some(Ok(Message::Close(_))) | None => break "the shell ended".to_string(),
-                    // Pings are answered by the library.
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => break format!("the connection to the node was lost: {e}"),
-                };
-                if on_data.send(InvokeResponseBody::Raw(bytes)).is_err() {
-                    break "the page went away".to_string();
+            event = link.next() => match event {
+                Event::Data(bytes) => {
+                    if on_data.send(InvokeResponseBody::Raw(bytes)).is_err() {
+                        break "the page went away".to_string();
+                    }
                 }
-            }
+                Event::Skip => {}
+                Event::End(why) => break why,
+            },
             cmd = rx.recv() => {
-                let text = match cmd {
-                    Some(Cmd::Input(data)) => input_frame(&data),
-                    Some(Cmd::Resize(cols, rows)) => resize_frame(cols, rows),
+                let sent = match cmd {
+                    Some(Cmd::Input(data)) => link.input(&data).await,
+                    Some(Cmd::Resize(cols, rows)) => link.resize(cols, rows).await,
                     Some(Cmd::Close) | None => break "closed".to_string(),
                 };
-                if ws.send(Message::text(text)).await.is_err() {
-                    break "the connection to the node was lost".to_string();
+                if !sent {
+                    break lost;
                 }
             }
             _ = keepalive.tick() => {
-                if ws.send(Message::text(KEEPALIVE)).await.is_err() {
-                    break "the connection to the node was lost".to_string();
+                if !link.keepalive().await {
+                    break lost;
                 }
             }
         }
     };
-    let _ = ws.close(None).await;
+    link.close().await;
     app.state::<Shells>().forget(id);
     let _ = app.emit("shell-closed", Closed { id, reason });
 }

@@ -117,6 +117,21 @@ impl Platform for Windows {
     fn tray_exists(app: &AppHandle) -> bool {
         crate::tray::exists(app)
     }
+
+    /// Windows' own OpenSSH agent service. Pageant is not tried.
+    #[cfg(windows)]
+    async fn ssh_agent() -> Option<super::SshAgent> {
+        russh::keys::agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")
+            .await
+            .ok()
+            .map(|a| a.dynamic())
+    }
+
+    // This file also builds on macOS, which has its own agent (macos.rs).
+    #[cfg(not(windows))]
+    async fn ssh_agent() -> Option<super::SshAgent> {
+        None
+    }
 }
 
 /// F40: certificate pinning for the Admin window.

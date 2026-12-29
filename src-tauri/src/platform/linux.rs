@@ -146,6 +146,15 @@ impl Platform for Linux {
     fn tray_exists(app: &AppHandle) -> bool {
         crate::tray::exists(app)
     }
+
+    /// The agent named by `SSH_AUTH_SOCK` (ssh-agent, gpg-agent, KDE's or
+    /// GNOME's), as `ssh` finds it.
+    async fn ssh_agent() -> Option<super::SshAgent> {
+        russh::keys::agent::client::AgentClient::connect_env()
+            .await
+            .ok()
+            .map(|a| a.dynamic())
+    }
 }
 
 /// Pick a WebKitGTK rendering path that works on this machine.

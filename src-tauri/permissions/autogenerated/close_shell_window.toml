@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-close-shell-window"
+description = "Enables the close_shell_window command without any pre-configured scope."
+commands.allow = ["close_shell_window"]
+
+[[permission]]
+identifier = "deny-close-shell-window"
+description = "Denies the close_shell_window command without any pre-configured scope."
+commands.deny = ["close_shell_window"]

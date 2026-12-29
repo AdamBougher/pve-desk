@@ -16,6 +16,9 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     #[error("Proxmox API error: {0}")]
     Api(String),
+    /// F48: the VM's SSH server, not Proxmox, so it must not say Proxmox.
+    #[error("{0}")]
+    Ssh(String),
     #[error("certificate not trusted (SHA-256 {0})")]
     CertUnverified(String),
     #[error("session rejected by the node")]

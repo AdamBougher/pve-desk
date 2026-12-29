@@ -1,6 +1,6 @@
 [package]
 name = "pve-desk"
-version = "1.2.12"
+version = "1.2.13"
 edition = "2021"
 description = "Desktop client for Proxmox VE"
 license = "MIT"
@@ -36,6 +36,7 @@ rustls-native-certs = "0.8"
 sha2 = "0.10"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 
 # Per-platform keyring backend. `secrets.rs` is identical on all three; only
 # the backend feature changes (F17).

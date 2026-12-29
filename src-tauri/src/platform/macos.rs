@@ -88,4 +88,12 @@ impl Platform for MacOs {
     fn tray_exists(app: &AppHandle) -> bool {
         Windows::tray_exists(app)
     }
+
+    /// The agent named by `SSH_AUTH_SOCK`; macOS starts one per login.
+    async fn ssh_agent() -> Option<super::SshAgent> {
+        russh::keys::agent::client::AgentClient::connect_env()
+            .await
+            .ok()
+            .map(|a| a.dynamic())
+    }
 }

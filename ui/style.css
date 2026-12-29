@@ -20,6 +20,8 @@ header { display: flex; justify-content: space-between; align-items: center; gap
 .controls { display: flex; align-items: center; gap: 6px; }
 #search { padding: 5px 8px; min-width: 180px; }
 .count { font-size: 0.6em; font-weight: normal; opacity: 0.6; vertical-align: middle; }
+/* `hidden` must win over every display rule below (form, label, …). */
+[hidden] { display: none !important; }
 form { display: grid; gap: 8px; max-width: 320px; }
 label { display: grid; gap: 2px; }
 table { width: 100%; border-collapse: collapse; margin-top: 8px; }
@@ -188,13 +190,36 @@ button.task[aria-expanded="true"]::after { content: "\25BE"; }
 
 /* F28: a guest's shell. The terminal fills the window below the header. */
 #shell-message { margin: 0 0 8px; opacity: 0.8; }
+/* F48: the shell opens in a row under its guest, or alone in its own window. */
+tr.shell-row > td { padding: 4px 8px 10px; }
+#shell header h1 { font-size: 1.1em; margin: 0; }
+body.shell-window #shell header h1 { font-size: 1.4em; }
+body.shell-window #shell-term { height: calc(100vh - 110px); }
 #shell-term {
-  height: calc(100vh - 140px);
+  position: relative;
+  height: 420px;
   min-height: 200px;
   padding: 4px;
+  box-sizing: border-box;
   background: #000;
 }
-#shell-term .xterm { height: 100%; }
+/* Out of the flow, so the terminal's own width never widens the table:
+   the fit addon sizes it to the cell, and the cell follows the window. */
+#shell-term .xterm { position: absolute; inset: 4px; }
+
+/* F48: the SSH form and its host key prompt. */
+label.check { display: flex; align-items: center; gap: 6px; }
+#ssh-form .hint { margin: 0; opacity: 0.7; font-size: 0.9em; }
+#shell-menu {
+  position: fixed; z-index: 10; display: flex; flex-direction: column;
+  background: #2b2b2b; border: 1px solid #555; padding: 2px; min-width: 9em;
+}
+#shell-menu button { text-align: left; border: none; background: none; padding: 4px 10px; }
+#shell-menu button:hover, #shell-menu button:focus { background: #3d5a80; }
+#ssh-hostkey { border: 1px solid #a66; padding: 0.75rem 1rem; margin: 1rem 0; }
+#ssh-hostkey h2 { margin-top: 0; font-size: 1.1em; }
+#ssh-fingerprint { display: block; word-break: break-all; padding: 0.5rem 0; }
+#ssh-hostkey .confirm-actions { margin-top: 0.75rem; }
 
 /* F46: node updates. */
 #updates { margin-top: 10px; border: 1px solid #8884; padding: 6px 10px; }

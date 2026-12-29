@@ -320,7 +320,7 @@ fn group_changelogs(updates: &[Update], raw: Vec<RawChangelog>) -> Vec<SourceCha
 
 /// A node name goes into the URL path, and the page sends it (F46). Only
 /// what a hostname can hold gets through.
-fn check_node(node: &str) -> Result<()> {
+pub(crate) fn check_node(node: &str) -> Result<()> {
     let ok = !node.is_empty() && node.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     if !ok {
         return Err(Error::Api(format!("not a node name: {node:?}")));
@@ -349,7 +349,7 @@ fn check_power(kind: &str, action: &str) -> Result<()> {
 }
 
 /// The guest type is a URL path segment too, so it is an exact match.
-fn check_kind(kind: &str) -> Result<()> {
+pub(crate) fn check_kind(kind: &str) -> Result<()> {
     if kind != "qemu" && kind != "lxc" {
         return Err(Error::Api(format!("unknown guest type: {kind}")));
     }
@@ -469,6 +469,74 @@ fn task_rows(raw: Vec<RawTask>) -> Vec<GuestTask> {
         .collect();
     out.sort_by_key(|t| std::cmp::Reverse(t.start));
     out
+}
+
+/// `network-get-interfaces`, as qemu-guest-agent writes it (F48).
+#[derive(Debug, Deserialize)]
+struct AgentNics {
+    #[serde(default)]
+    result: Vec<AgentNic>,
+}
+
+/// One interface. The guest agent fills `ips`. A container's `interfaces`
+/// gives `inet` and `inet6` as `address/prefix` text; newer nodes may also
+/// give `ip-addresses`, so both are read.
+#[derive(Debug, Deserialize)]
+struct AgentNic {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "ip-addresses")]
+    ips: Vec<AgentIp>,
+    #[serde(default)]
+    inet: Option<String>,
+    #[serde(default)]
+    inet6: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentIp {
+    #[serde(rename = "ip-address")]
+    address: String,
+    #[serde(default, rename = "ip-address-type")]
+    kind: String,
+}
+
+/// The addresses worth offering: IPv4 before IPv6, no loopback and no
+/// link-local, each once, in the order the agent gave them.
+fn pick_addresses(nics: &[AgentNic]) -> Vec<String> {
+    let usable = |ip: &AgentIp| {
+        let a = ip.address.as_str();
+        !(a.starts_with("127.")
+            || a.starts_with("169.254.")
+            || a == "::1"
+            || a.to_ascii_lowercase().starts_with("fe80:"))
+    };
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for nic in nics.iter().filter(|n| n.name != "lo") {
+        // `inet` text, without its prefix length, as if the agent sent it.
+        let text = |t: &Option<String>, kind: &str| {
+            t.iter()
+                .flat_map(|t| t.split([' ', ',']))
+                .filter_map(|a| a.split('/').next())
+                .filter(|a| !a.is_empty())
+                .map(|a| AgentIp {
+                    address: a.to_string(),
+                    kind: kind.to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut from_text = text(&nic.inet, "ipv4");
+        from_text.extend(text(&nic.inet6, "ipv6"));
+        for ip in nic.ips.iter().chain(&from_text).filter(|ip| usable(ip)) {
+            let list = if ip.kind == "ipv6" { &mut v6 } else { &mut v4 };
+            if !list.contains(&ip.address) {
+                list.push(ip.address.clone());
+            }
+        }
+    }
+    v4.extend(v6);
+    v4
 }
 
 /// What `termproxy` returns (F28). No `Debug`: it holds a ticket.
@@ -1130,6 +1198,28 @@ impl Session {
         Ok(config_text(&config, "serial0").is_some_and(|v| is_socket_serial(&v)))
     }
 
+    /// F48: the addresses the guest agent reports for a VM, best first. An
+    /// error means no answer (no agent, a stopped VM, no permission); the
+    /// caller falls back to an empty form.
+    pub async fn agent_addresses(&self, node: &str, vmid: u32) -> Result<Vec<String>> {
+        check_node(node)?;
+        let nics: AgentNics = self
+            .get(&format!(
+                "/nodes/{node}/qemu/{vmid}/agent/network-get-interfaces"
+            ))
+            .await?;
+        Ok(pick_addresses(&nics.result))
+    }
+
+    /// F48: a container's addresses, from the node (no agent needed).
+    pub async fn container_addresses(&self, node: &str, vmid: u32) -> Result<Vec<String>> {
+        check_node(node)?;
+        let nics: Vec<AgentNic> = self
+            .get(&format!("/nodes/{node}/lxc/{vmid}/interfaces"))
+            .await?;
+        Ok(pick_addresses(&nics))
+    }
+
     /// F28: ask the node for a shell. The ticket it returns is good for one
     /// connection and is not the session ticket.
     async fn termproxy(&self, node: &str, kind: &str, vmid: u32) -> Result<ShellTicket> {
@@ -1336,10 +1426,54 @@ impl Session {
 mod tests {
     use super::{
         check_kind, check_node, check_power, check_upid, encode, group_changelogs, guest_options,
-        hello, is_socket_serial, login_line, new_entries, shell_ticket, task_rows, ApiResponse,
-        Guest, Hello, LogPage, RawChangelog, RawConfig, RawShellTicket, RawTask, Update,
-        POWER_ACTIONS,
+        hello, is_socket_serial, login_line, new_entries, pick_addresses, shell_ticket, task_rows,
+        AgentNic, AgentNics, ApiResponse, Guest, Hello, LogPage, RawChangelog, RawConfig,
+        RawShellTicket, RawTask, Update, POWER_ACTIONS,
     };
+
+    #[test]
+    fn offers_the_guest_agents_usable_addresses() {
+        let body: ApiResponse<AgentNics> = serde_json::from_str(
+            r#"{"data":{"result":[
+                {"name":"lo","ip-addresses":[{"ip-address":"127.0.0.1","ip-address-type":"ipv4","prefix":8}]},
+                {"name":"eth0","hardware-address":"bc:24:11:00:00:01","ip-addresses":[
+                    {"ip-address":"fe80::1","ip-address-type":"ipv6","prefix":64},
+                    {"ip-address":"2001:db8::5","ip-address-type":"ipv6","prefix":64},
+                    {"ip-address":"192.168.1.50","ip-address-type":"ipv4","prefix":24}]},
+                {"name":"docker0","ip-addresses":[
+                    {"ip-address":"172.17.0.1","ip-address-type":"ipv4","prefix":16},
+                    {"ip-address":"192.168.1.50","ip-address-type":"ipv4","prefix":24}]},
+                {"name":"eth1"}
+            ]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_addresses(&body.data.result),
+            ["192.168.1.50", "172.17.0.1", "2001:db8::5"]
+        );
+        // An agent that says nothing gives nothing.
+        let empty: ApiResponse<AgentNics> = serde_json::from_str(r#"{"data":{}}"#).unwrap();
+        assert!(pick_addresses(&empty.data.result).is_empty());
+    }
+
+    #[test]
+    fn offers_a_containers_usable_addresses() {
+        let body: ApiResponse<Vec<AgentNic>> = serde_json::from_str(
+            r#"{"data":[
+                {"name":"lo","hwaddr":"00:00:00:00:00:00","inet":"127.0.0.1/8","inet6":"::1/128"},
+                {"name":"eth0","hwaddr":"bc:24:11:00:00:02","inet":"192.168.1.60/24",
+                 "inet6":"fe80::be24:11ff:fe00:2/64"},
+                {"name":"eth1","hwaddr":"bc:24:11:00:00:03","inet6":"2001:db8::6/64",
+                 "ip-addresses":[{"ip-address":"10.0.0.6","ip-address-type":"inet","prefix":8}]},
+                {"name":"eth2","hwaddr":"bc:24:11:00:00:04"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_addresses(&body.data),
+            ["192.168.1.60", "10.0.0.6", "2001:db8::6"]
+        );
+    }
 
     #[test]
     fn reads_the_shell_ticket_and_builds_the_login_line() {

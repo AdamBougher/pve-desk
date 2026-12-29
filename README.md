@@ -71,13 +71,15 @@ Windows and wanted the same experience on Linux, so I built one.
   points for a container. It shows the values in use, not changes that wait
   for a restart. It is read-only; changing an option is Admin's job. Needs
   `VM.Audit` on the account.
-- **A guest's shell.** A running guest has a **Shell** button in its detail.
+- **A guest's shell.** Every row has a **Shell** button before its power
+  buttons; it works when the guest is running.
   It opens a terminal (xterm.js) in a view over the list, with colours,
-  full-screen programs and resize. A container always has one. A VM needs a
-  serial port of type socket (`serial0`); without one the view says how to add
-  it. The app holds the connection to the node, so the page never sees the
-  session ticket. One shell at a time; logging out closes it. Needs
-  `VM.Console` on the account.
+  full-screen programs and resize. A container's shell comes from the node.
+  A VM's shell opens over SSH (being tested, F48); its serial console is off
+  for now (F49), and Admin's console is the way in when SSH cannot work. The
+  app holds the connection to the node, so the page never sees the session
+  ticket. One shell at a time; logging out closes it. Needs `VM.Console` on
+  the account.
 - **Certificate verification that survives renewal.** The node must either
   validate against your OS trust store *or* match the SHA-256 fingerprint you
   confirmed when you first set the connection up. So a real certificate
