@@ -1837,6 +1837,11 @@ no status is running, `unknown` is unknown, and any other text is an error
 with that text as its detail. Each outcome has a shape and a word (as F31),
 so it does not depend on colour.
 
+**Closed 2026-12-29.** The user saw the task list in the app and it was
+correct. `a_real_node` confirmed the data and the refused log. The running
+task and the long log went to #30. The user then looked at failed logs on
+screen, and they were fine.
+
 ### A guest's shell in Home (F28, 2026-12-17)
 **Q28.1: xterm.js, vendored.** The prebuilt files go into `ui/vendor/` and
 load with a script tag. No Node, no bundler, no npm in the build. It is the
@@ -1983,6 +1988,32 @@ question of turning it on again. What only the serial console gives: access
 when the guest's network or `sshd` is broken, the boot messages, and no account
 on the guest. What it lacks: the guest does not learn the terminal size, it is
 one shared console, and most VMs have no `serial0`.
+
+### When v3 is done (F15, 2026-12-28)
+**Q15.1: one run on a live node.** From Home, without Admin: read a guest's
+tasks, open its shell and read its options. Then check that Admin still works.
+Without a criterion, v3 has no end. Rejected: a week of daily use without Admin
+for these jobs. It is stronger proof, but it keeps v3 open for at least 7 days.
+
+**Q15.2: Admin stays a tab.** It is the escape hatch for everything Home does
+not do (storage, backups, cluster configuration), and it is already proven.
+
+**Closed 2026-12-29.** The user did the run: tasks, shell (a container and a
+VM) and options from Home, then Admin. All worked.
+
+### A read-only test against a real node (2026-12-28)
+`a_real_node` in `api.rs`, ignored by default, checks the parsing of guests,
+options, tasks and logs against a real node. The user chose it over clicking
+through every scenario, and let the model run it. It takes a saved
+connection's pin and keyring password, so no secret is typed or printed, and
+`PinnedVerifier` stays in the path. It only reads (apart from the login). On
+the user's server the model asks before a shutdown or stop, and never deletes.
+It does not check the screen or the shell.
+
+First run (2026-12-28): 23 guests, 319 tasks (307 OK, 12 failed), 8 logs of 1
+or 2 lines, all newest first. An account without `Sys.Audit` was refused the
+log of another user's task with the app's message. Not seen: a running task, a
+warning, a log over 200 lines.
 
 ## Cut and superseded features
 
