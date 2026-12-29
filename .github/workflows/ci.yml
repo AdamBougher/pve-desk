@@ -8,6 +8,12 @@ on:
 
 # Linux is the hand-verified platform; Windows is in scope (F17) but has no
 # manual testing yet, so CI is the only thing proving it still compiles.
+# No debug information in CI builds. It makes target/ much larger, and the
+# three CI caches filled GitHub's 10 GB limit, which left no room for the
+# release caches.
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
   check:
     name: ${{ matrix.os }}
@@ -40,8 +46,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-cargo-nodebug-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-nodebug-
 
       - name: Format
         if: runner.os == 'Linux'
