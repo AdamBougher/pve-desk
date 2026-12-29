@@ -1967,4 +1967,91 @@ pkg (2:1.2+pmx1) trixie; urgency=medium
         assert_eq!(sight(false, true), (true, true, false));
         assert_eq!(sight(false, false), (false, false, false));
     }
+
+    /// F27, F29 against a real node, read-only: it logs in and sends GETs.
+    /// Set `PVE_DESK_TEST_CONNECTION` to the name of a saved connection (its
+    /// certificate pin and keyring password are used), then run with
+    /// `--ignored --nocapture`. It prints VMIDs and counts only.
+    /// `PVE_DESK_TEST_LIMITED` names a second connection with no `Sys.Audit`:
+    /// it must be refused the log of a task that it did not start.
+    #[tokio::test]
+    #[ignore = "needs a Proxmox node"]
+    async fn a_real_node() {
+        let name = std::env::var("PVE_DESK_TEST_CONNECTION").expect("PVE_DESK_TEST_CONNECTION");
+        let cfg = crate::config::load().unwrap().expect("no config");
+        let host = cfg.host(&name).unwrap();
+        let password = crate::secrets::get_password(&host.userid(), &host.host).unwrap();
+        let session = super::login(host, &password, None).await.unwrap();
+        let guests = session.list_guests().await.unwrap();
+        println!("guests: {}", guests.len());
+
+        let mut failures = Vec::new();
+        let mut outcomes = std::collections::BTreeMap::new();
+        let (mut logs, mut longest) = (0, 0);
+        for g in guests.iter().filter(|g| g.template != Some(1)) {
+            let id = g.vmid;
+            match session.guest_options(&g.node, &g.kind, id).await {
+                Ok(o) => println!("{id} {}: {} options", g.kind, o.len()),
+                Err(e) => failures.push(format!("{id} options: {e}")),
+            }
+            let tasks = match session.guest_tasks(&g.node, id).await {
+                Ok(tasks) => tasks,
+                Err(e) => {
+                    failures.push(format!("{id} tasks: {e}"));
+                    continue;
+                }
+            };
+            let failed = tasks.iter().filter(|t| t.outcome != "ok").count();
+            println!("{id}: {} tasks, {failed} not OK", tasks.len());
+            if !tasks.windows(2).all(|w| w[0].start >= w[1].start) {
+                failures.push(format!("{id}: tasks are not newest first"));
+            }
+            for t in &tasks {
+                *outcomes.entry(t.outcome).or_insert(0) += 1;
+                if t.user.is_empty() {
+                    failures.push(format!("{id}: a {} task has no user", t.label));
+                }
+            }
+            // A few per guest: the ones Home lets you open.
+            for t in tasks.iter().filter(|t| t.outcome != "ok").take(3) {
+                match session.task_log(&g.node, id, &t.upid).await {
+                    Ok(log) => {
+                        logs += 1;
+                        longest = longest.max(log.total);
+                        let want = log.total.min(super::LOG_LINES);
+                        if log.lines.len() as u64 != want {
+                            failures.push(format!(
+                                "{id} {}: {} of {} lines, expected {want}",
+                                t.label,
+                                log.lines.len(),
+                                log.total
+                            ));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{id} {} log: {e}", t.label)),
+                }
+            }
+        }
+        if let Ok(limited) = std::env::var("PVE_DESK_TEST_LIMITED") {
+            let host = cfg.host(&limited).unwrap();
+            let password = crate::secrets::get_password(&host.userid(), &host.host).unwrap();
+            let other = super::login(host, &password, None).await.unwrap();
+            let mut refused = None;
+            for g in guests.iter().filter(|g| g.template != Some(1)) {
+                let tasks = session.guest_tasks(&g.node, g.vmid).await.unwrap();
+                if let Some(t) = tasks.iter().find(|t| t.user != host.userid()) {
+                    refused = Some(other.task_log(&g.node, g.vmid, &t.upid).await);
+                    break;
+                }
+            }
+            match refused {
+                Some(Err(e)) => println!("limited account refused: {e}"),
+                Some(Ok(_)) => failures.push("the limited account read another's log".into()),
+                None => failures.push("no task of another user to try".into()),
+            }
+        }
+        println!("outcomes: {outcomes:?}");
+        println!("logs read: {logs}, longest: {longest} lines");
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 }

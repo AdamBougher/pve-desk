@@ -72,6 +72,11 @@ Windows and wanted the same experience on Linux, so I built one.
   points for a container. It shows the values in use, not changes that wait
   for a restart. It is read-only; changing an option is Admin's job. Needs
   `VM.Audit` on the account.
+- **A guest's tasks.** Press **Tasks** in a guest's detail to see what
+  Proxmox recorded about it: type, time, user, duration and outcome, newest
+  first. A task that did not end OK opens its log (the last 200 lines). It is
+  read on the press. Without `Sys.Audit` on the node, the account sees only the
+  tasks that it started.
 - **A guest's shell.** Every row has a **Shell** button before its power
   buttons; it works when the guest is running.
   It opens a terminal (xterm.js) in a view over the list, with colours,
@@ -341,9 +346,10 @@ packaging/                .desktop entry + Arch PKGBUILD
 
 Most of the code in this repository was written by **Claude Opus 5**, via
 Anthropic's Claude Code, working from my direction. I chose the scope, made the
-architecture calls, reviewed the output, and ran every test against my own
-Proxmox node. The model has never had access to that node or to my
-credentials.
+architecture calls, reviewed the output, and tested the app against my own
+Proxmox node. Since 2026-12-28 the model can also run a read-only test against
+that node, when I ask it to. The test takes the password from the system
+keyring and does not print it.
 
 - [CLAUDE.md](CLAUDE.md) is the agreement it works under, including the hard
   rules in [How your credentials are handled](#how-your-credentials-are-handled).
