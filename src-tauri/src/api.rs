@@ -739,6 +739,16 @@ fn fingerprint(cert: &CertificateDer<'_>) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// [`fingerprint`] of a PEM certificate, for a webview that reports one that
+/// way (F40). `None` if it cannot be read.
+#[cfg(any(windows, test))]
+pub fn pem_fingerprint(pem: &str) -> Option<String> {
+    use rustls::pki_types::pem::PemObject;
+    CertificateDer::from_pem_slice(pem.as_bytes())
+        .ok()
+        .map(|cert| fingerprint(&cert))
+}
+
 /// What the verifier saw during a handshake.
 ///
 /// Recorded even when verification fails, so a rejected connection can tell
@@ -1453,6 +1463,18 @@ mod tests {
             .into_iter()
             .map(|o| format!("{}={}", o.label, o.value))
             .collect()
+    }
+
+    /// F40: the PEM WebView2 reports must give the fingerprint that login
+    /// pinned, which is of the DER bytes.
+    #[test]
+    fn a_pem_fingerprint_is_of_the_der_bytes() {
+        let pem = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n";
+        assert_eq!(
+            super::pem_fingerprint(pem).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(super::pem_fingerprint("not a certificate"), None);
     }
 
     #[test]
