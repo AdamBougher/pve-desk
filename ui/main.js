@@ -844,8 +844,8 @@ function createRowEntry(g) {
     detailTr: null,
     detailCells: null,
     detailText: null,
-    // F29: the Options button and its list, inside the detail.
-    options: null,
+    // F29, F27: the Options and Tasks buttons, with their boxes.
+    panels: [],
   };
   markPin(entry, pins.has(g.vmid));
   paintLight(entry, g);
@@ -857,7 +857,8 @@ function buildDetail(entry, g) {
   const tr = document.createElement("tr");
   tr.className = "detail";
   const td = document.createElement("td");
-  td.colSpan = 8;
+  // 7 columns of text, and the Power column for the buttons.
+  td.colSpan = 7;
   const dl = document.createElement("dl");
   const cells = {};
   for (const [key, label] of [
@@ -871,9 +872,12 @@ function buildDetail(entry, g) {
     cells[key] = dd;
     dl.append(dt, dd);
   }
+  // The buttons sit in the Power column, under the guest's own buttons.
+  const buttons = document.createElement("td");
+  buttons.className = "detail-buttons";
   td.append(dl);
-  buildOptions(entry, g.vmid, td);
-  tr.append(td);
+  buildPanels(entry, g.vmid, buttons, td);
+  tr.append(td, buttons);
   entry.detailTr = tr;
   tr.classList.toggle("pinned", entry.pinned);
   entry.detailCells = cells;
@@ -881,50 +885,71 @@ function buildDetail(entry, g) {
   fillDetail(entry, g);
 }
 
-// F29: the Options button, and the box its list goes in. The config is a
-// per-guest call, so it is sent on a press and not when the detail opens.
-function buildOptions(entry, vmid, parent) {
+// F29, F27: a button under a guest's detail and the box it fills. The data is
+// a per-guest call, so it is read on a press and not when the detail opens
+// (F25). Each press reads again, so a list is never older than that press.
+function buildPanel(entry, name, label, read, draw) {
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "options-toggle";
-  button.textContent = "Options";
+  button.className = `panel-toggle ${name}-toggle`;
+  button.textContent = label;
   button.setAttribute("aria-expanded", "false");
   const box = document.createElement("div");
-  box.className = "options";
+  box.className = `panel ${name}`;
   box.hidden = true;
+  const panel = { button, box, request: 0 };
   button.addEventListener("click", () => {
-    if (box.hidden) openOptions(entry, vmid);
-    else closeOptions(entry);
+    if (box.hidden) openPanel(panel, label.toLowerCase(), read, draw);
+    else closePanel(panel);
   });
-  entry.options = { button, box, request: 0 };
-  parent.append(button, box);
+  entry.panels.push(panel);
+  return panel;
 }
 
-function closeOptions(entry) {
-  if (!entry.options) return;
-  const { button, box } = entry.options;
-  entry.options.request++;
-  box.hidden = true;
-  button.setAttribute("aria-expanded", "false");
+function buildPanels(entry, vmid, head, parent) {
+  // `entry.node` and `entry.kind` are read on the press: a guest can move.
+  const options = buildPanel(entry, "options", "Options",
+    () => invoke("guest_options", { node: entry.node, kind: entry.kind, vmid }),
+    drawOptions);
+  const tasks = buildPanel(entry, "tasks", "Tasks",
+    () => invoke("guest_tasks", { node: entry.node, vmid }),
+    (box, list) => drawTasks(box, list, entry, vmid));
+  const bar = document.createElement("div");
+  bar.className = "panel-bar";
+  bar.append(options.button, tasks.button);
+  head.append(bar);
+  parent.append(options.box, tasks.box);
 }
 
-// Reads the options again on each open, so a list is never older than the
-// press that opened it.
-async function openOptions(entry, vmid) {
-  const { button, box } = entry.options;
+function closePanel(panel) {
   // Closing, or opening again, makes an answer still on its way stale.
-  const request = ++entry.options.request;
+  panel.request++;
+  panel.box.hidden = true;
+  panel.button.setAttribute("aria-expanded", "false");
+}
+
+function closePanels(entry) {
+  entry.panels.forEach(closePanel);
+}
+
+async function openPanel(panel, what, read, draw) {
+  const { button, box } = panel;
+  const request = ++panel.request;
   box.hidden = false;
   button.setAttribute("aria-expanded", "true");
-  box.textContent = "Reading options…";
-  let options;
+  box.textContent = `Reading ${what}…`;
+  let data;
   try {
-    options = await invoke("guest_options", { node: entry.node, kind: entry.kind, vmid });
+    data = await read();
   } catch (e) {
-    if (request === entry.options.request) box.textContent = `Could not read the options: ${e}`;
+    if (request === panel.request) box.textContent = `Could not read the ${what}: ${e}`;
     return;
   }
-  if (request !== entry.options.request) return;
+  if (request !== panel.request) return;
+  draw(box, data);
+}
+
+function drawOptions(box, options) {
   const dl = document.createElement("dl");
   for (const { label, value } of options) {
     const dt = document.createElement("dt");
@@ -936,6 +961,109 @@ async function openOptions(entry, vmid) {
   const note = document.createElement("p");
   note.textContent = "Read-only. To change an option, or to see the others, use Admin.";
   box.replaceChildren(dl, note);
+}
+
+// F27: each outcome has a shape and a word, so it does not depend on colour.
+const TASK_OUTCOMES = {
+  ok: "OK",
+  warning: "Warnings",
+  error: "Failed",
+  running: "Running",
+  unknown: "Unknown",
+};
+
+// Seconds of a task, as "4s", "3m 12s" or "1h 5m".
+function fmtDuration(secs) {
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ${secs % 60}s`;
+  return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
+
+function drawTasks(box, tasks, entry, vmid) {
+  if (tasks.length === 0) {
+    box.textContent = "No tasks are recorded for this guest.";
+    return;
+  }
+  const list = document.createElement("ul");
+  list.className = "task-list";
+  for (const task of tasks) list.append(taskItem(task, entry, vmid));
+  const note = document.createElement("p");
+  note.textContent = "The newest tasks this account may read. Press a task that did not end OK to read its log.";
+  box.replaceChildren(list, note);
+}
+
+// One task: a row of cells. A task that ended OK is a plain row: its log is
+// "TASK OK", and the word OK already says that. Every other outcome opens its
+// log on a press (Q27.4).
+function taskItem(task, entry, vmid) {
+  const li = document.createElement("li");
+  const outcome = TASK_OUTCOMES[task.outcome] ? task.outcome : "unknown";
+  const word = TASK_OUTCOMES[outcome];
+  const opens = outcome !== "ok";
+  const head = document.createElement(opens ? "button" : "div");
+  head.className = "task";
+  if (opens) {
+    head.type = "button";
+    head.setAttribute("aria-expanded", "false");
+  }
+  const light = document.createElement("span");
+  light.className = `light task-${outcome}`;
+  light.setAttribute("role", "img");
+  light.setAttribute("aria-label", word);
+  light.title = word;
+  const cell = (cls, value) => {
+    const c = document.createElement("span");
+    c.className = cls;
+    c.textContent = value;
+    return c;
+  };
+  head.append(
+    light,
+    cell("task-label", task.label),
+    cell("task-when", new Date(task.start * 1000)
+      .toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })),
+    cell("task-user", task.user),
+    cell("task-duration", task.end == null ? "" : fmtDuration(Math.max(0, task.end - task.start))),
+    cell("task-outcome", word),
+  );
+  li.append(head);
+  if (task.detail) {
+    const detail = document.createElement("p");
+    detail.className = "task-detail";
+    detail.textContent = task.detail;
+    li.append(detail);
+  }
+  if (!opens) return li;
+  const box = document.createElement("div");
+  box.className = "task-log";
+  box.hidden = true;
+  li.append(box);
+  const panel = { button: head, box, request: 0 };
+  head.addEventListener("click", () => {
+    if (box.hidden) {
+      openPanel(panel, "log",
+        () => invoke("task_log", { node: entry.node, vmid, upid: task.upid }),
+        drawLog);
+    } else {
+      closePanel(panel);
+    }
+  });
+  return li;
+}
+
+function drawLog(box, log) {
+  const pre = document.createElement("pre");
+  pre.textContent = log.lines.join("\n");
+  const nodes = [];
+  if (log.total > log.lines.length) {
+    const note = document.createElement("p");
+    note.textContent = `The last ${log.lines.length} of ${log.total} lines.`;
+    nodes.push(note);
+  } else if (log.lines.length === 0) {
+    pre.textContent = "The log is empty.";
+  }
+  box.replaceChildren(...nodes, pre);
 }
 
 // Diffed the same way patchRow() diffs its cells (F22): an open detail whose
@@ -971,7 +1099,7 @@ function toggleDetail(vmid) {
     if (entry.detailTr) fillDetail(entry, g);
     else buildDetail(entry, g);
   } else {
-    closeOptions(entry);
+    closePanels(entry);
   }
   entry.open = !entry.open;
   entry.toggle.setAttribute("aria-expanded", String(entry.open));

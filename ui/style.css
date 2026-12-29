@@ -137,12 +137,53 @@ tr.detail dl {
 tr.detail dt { opacity: 0.6; }
 tr.detail dt::after { content: ":"; }
 tr.detail dd { margin: 0 12px 0 0; font-variant-numeric: tabular-nums; }
-/* F29: a guest's options, one per line under the detail's numbers. */
-button.options-toggle { margin-top: 6px; padding: 1px 8px; font-size: 0.9em; }
-.options { margin-top: 6px; font-size: 0.9em; }
+/* F29, F27: the buttons sit in the Power column of a guest's detail, so they
+   line up with the guest's own buttons. The boxes they fill are under the
+   line of numbers. */
+tr.detail > td { vertical-align: top; }
+tr.detail > td.detail-buttons { padding: 2px 8px 0; }
+.panel-bar { display: flex; gap: 4px; }
+button.panel-toggle { padding: 1px 8px; font-size: 0.9em; }
+.panel { margin-top: 6px; font-size: 0.9em; }
 tr.detail .options dl { display: grid; grid-template-columns: max-content 1fr; font-size: inherit; }
 .options dd { overflow-wrap: anywhere; }
-.options p { margin: 6px 0 0; opacity: 0.6; }
+.panel > p { margin: 6px 0 0; opacity: 0.6; }
+
+/* F27: a guest's tasks, one row each in columns. Each outcome has its own
+   shape (as F31's lights). Only a task that did not end OK is a button. */
+.task-list { list-style: none; margin: 0; padding: 0; }
+.task-list li { margin: 0; }
+button.task { all: unset; cursor: pointer; font: inherit; }
+button.task, div.task {
+  display: grid;
+  grid-template-columns: 1em 6.5em 10em 6em 5em 6em 1em;
+  align-items: center;
+  gap: 0 0.6em;
+  padding: 2px 0;
+}
+button.task:hover { background: #8882; }
+button.task:focus-visible { outline: 2px solid #e57000; outline-offset: -1px; }
+button.task::after { content: "\25B8"; opacity: 0.6; }
+button.task[aria-expanded="true"]::after { content: "\25BE"; }
+.task > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.task-when, .task-user, .task-duration { opacity: 0.8; }
+.task-ok { background: #2a9d4b; border-radius: 50%; }
+.task-error { background: #d64545; border-radius: 1px; }
+.task-warning { background: #e5a000; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+.task-running { background: #e5a000; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.task-unknown { box-sizing: border-box; border: 2px solid #888; border-radius: 50%; }
+.task-detail { margin: 0 0 2px calc(1em + 0.6em); color: #d64545; overflow-wrap: anywhere; }
+.task-log { margin: 2px 0 6px calc(1em + 0.6em); }
+.task-log pre {
+  margin: 0;
+  padding: 4px 8px;
+  background: #8881;
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.95em;
+}
 #status { opacity: 0.7; margin: 0; font-size: 0.9em; }
 
 /* F46: node updates. */

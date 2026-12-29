@@ -1,7 +1,9 @@
 //! Tauri commands: the bridge between the HTML frontend and Rust.
 //! The frontend calls these with `window.__TAURI__.core.invoke("name", {...})`.
 
-use crate::api::{self, Changelog, Guest, GuestOption, NodeUpdates, PackageChanges, Session};
+use crate::api::{
+    self, Changelog, Guest, GuestOption, GuestTask, NodeUpdates, PackageChanges, Session, TaskLog,
+};
 use crate::config::{self, Config, HostConfig};
 use crate::error::{Error, Result};
 use crate::platform::{Os, Platform};
@@ -417,6 +419,50 @@ pub async fn guest_options(
     match session.guest_options(&node, &kind, vmid).await {
         Err(Error::Unauthorized) => match relogin(&state, &name).await {
             Ok(session) => session.guest_options(&node, &kind, vmid).await,
+            Err(e) => {
+                session_lost(&app, &state, &e);
+                Err(e)
+            }
+        },
+        other => other,
+    }
+}
+
+/// F27: the recent tasks of one guest. Read-only.
+#[tauri::command]
+pub async fn guest_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node: String,
+    vmid: u32,
+) -> Result<Vec<GuestTask>> {
+    let (name, session) = fresh_session(&state).await?;
+    match session.guest_tasks(&node, vmid).await {
+        Err(Error::Unauthorized) => match relogin(&state, &name).await {
+            Ok(session) => session.guest_tasks(&node, vmid).await,
+            Err(e) => {
+                session_lost(&app, &state, &e);
+                Err(e)
+            }
+        },
+        other => other,
+    }
+}
+
+/// F27: the last lines of one task's log. Read-only; `upid` must belong to
+/// this node and this guest (`check_upid` in `api.rs`).
+#[tauri::command]
+pub async fn task_log(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node: String,
+    vmid: u32,
+    upid: String,
+) -> Result<TaskLog> {
+    let (name, session) = fresh_session(&state).await?;
+    match session.task_log(&node, vmid, &upid).await {
+        Err(Error::Unauthorized) => match relogin(&state, &name).await {
+            Ok(session) => session.task_log(&node, vmid, &upid).await,
             Err(e) => {
                 session_lost(&app, &state, &e);
                 Err(e)

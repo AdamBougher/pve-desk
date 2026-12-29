@@ -99,6 +99,18 @@ const FIXTURES = {
     { label: "Memory", value: "16 GiB" },
     { label: "Network net0", value: 'virtio <img src=x onerror="window.__XSS=1">' },
   ],
+  // F27: what `guest_tasks` and `task_log` in api.rs return. The log holds
+  // markup on purpose: it must show as text.
+  guest_tasks: [
+    { upid: "UPID:pve:0001:0002:6C00:qmshutdown:100:root@pam:", label: "Shutdown",
+      user: "root@pam", start: 1765000300, end: null, outcome: "running", detail: null },
+    { upid: "UPID:pve:0001:0002:6B00:vzdump:100:root@pam:", label: "Backup",
+      user: "root@pam", start: 1765000200, end: 1765000500, outcome: "error",
+      detail: 'job errors <img src=x onerror="window.__XSS=1">' },
+    { upid: "UPID:pve:0001:0002:6A00:qmstart:100:root@pam:", label: "Start",
+      user: "root@pam", start: 1765000100, end: 1765000103, outcome: "ok", detail: null },
+  ],
+  task_log: { total: 3, lines: ["INFO: starting", "ERROR: <b>disk full</b>", "INFO: end"] },
   get_pins: [],
   set_pinned: null,
   list_guests: [
@@ -778,6 +790,64 @@ async function smoke() {
   await waitUntil(async () => (await text(".options")).includes("VM.Audit"), "the reason");
   check("a refusal says why", (await text(".options")).includes("Could not read the options"));
   await exec(`delete window.__FAIL.guest_options; return true`);
+
+  console.log("a guest's tasks (F27)");
+  const taskCalls = async (cmd) => (await calls()).filter((c) => c.cmd === cmd);
+  check("no tasks were read before the press", (await taskCalls("guest_tasks")).length === 0);
+  await click("button.tasks-toggle");
+  await waitUntil(async () => (await count(".tasks li")) === 3, "the tasks");
+  check("the page sends node and VMID only",
+    JSON.stringify((await taskCalls("guest_tasks"))[0]?.args) ===
+      JSON.stringify({ node: "pve", vmid: 100 }));
+  const taskText = await exec(`return [...document.querySelectorAll(".tasks li > .task")].map(b=>b.textContent)`);
+  check("the list is in the order sent (newest first)",
+    taskText[0].startsWith("Shutdown") && taskText[2].startsWith("Start"), JSON.stringify(taskText));
+  check("a running task has no duration, and says Running",
+    taskText[0].includes("Running") &&
+      (await text(".tasks li:nth-child(1) .task-duration")) === "", taskText[0]);
+  check("a duration is shown", taskText[1].includes("5m 0s"), taskText[1]);
+  check("a failed task is told apart by shape and word",
+    (await count(".tasks .task-error")) === 1 && (await count(".tasks .task-ok")) === 1 &&
+      (await count(".tasks .task-running")) === 1 && taskText[1].includes("Failed"));
+  check("the node's error text is shown, as text",
+    (await text(".tasks .task-detail")).includes("job errors") &&
+      (await count(".tasks .task-detail img")) === 0 && !(await exec(`return !!window.__XSS`)));
+  check("only a task that did not end OK is a button",
+    JSON.stringify(await exec(`return [...document.querySelectorAll(".tasks li > .task")].map(b=>b.tagName)`))
+      === JSON.stringify(["BUTTON", "BUTTON", "DIV"]));
+  await exec(`document.querySelectorAll(".tasks li > .task")[2].click(); return true`);
+  check("no log was read before a task was pressed", (await taskCalls("task_log")).length === 0);
+  await exec(`document.querySelectorAll(".tasks li > .task")[1].click(); return true`);
+  await waitUntil(async () => (await count(".task-log pre")) === 1, "the log");
+  const logArgs = (await taskCalls("task_log"))[0]?.args ?? {};
+  check("the page sends node, VMID and UPID only",
+    Object.keys(logArgs).sort().join() === "node,upid,vmid" && logArgs.node === "pve" &&
+      logArgs.vmid === 100 && logArgs.upid === "UPID:pve:0001:0002:6B00:vzdump:100:root@pam:",
+    JSON.stringify(logArgs));
+  check("log lines are shown as the node sent them",
+    (await text(".tasks li:nth-child(2) .task-log pre")) === "INFO: starting\nERROR: <b>disk full</b>\nINFO: end");
+  check("log text is not parsed as HTML", (await count(".tasks li:nth-child(2) .task-log pre b")) === 0);
+  await exec(`window.__RESPONSES.task_log = { total: 5000, lines: ["x","y"] }; return true`);
+  await exec(`var b=document.querySelectorAll(".tasks li > .task")[1]; b.click(); b.click(); return true`);
+  await waitUntil(async () => (await text(".tasks li:nth-child(2) .task-log")).includes("of 5000"), "the total");
+  check("a cut log says how many lines there are", (await text(".tasks li:nth-child(2) .task-log")).includes("The last 2 of 5000 lines."));
+  await exec(`window.__FAIL.task_log = "the account needs Sys.Audit"; return true`);
+  await exec(`var b=document.querySelectorAll(".tasks li > .task")[1]; b.click(); b.click(); return true`);
+  await waitUntil(async () => (await text(".tasks li:nth-child(2) .task-log")).includes("Sys.Audit"), "the log error");
+  check("a refused log says why, and nothing keeps spinning",
+    (await text(".tasks li:nth-child(2) .task-log")).includes("Could not read the log") && !(await text(".tasks li:nth-child(2) .task-log")).includes("Reading"));
+  await exec(`delete window.__FAIL.task_log; return true`);
+  await click("button.tasks-toggle");
+  await exec(`window.__RESPONSES.guest_tasks = []; return true`);
+  await click("button.tasks-toggle");
+  await waitUntil(async () => (await text(".tasks")).includes("No tasks"), "the empty text");
+  check("a guest with no tasks says so", (await text(".tasks")).includes("No tasks are recorded"));
+  await exec(`window.__FAIL.guest_tasks = "no route to the node"; return true`);
+  await click("button.tasks-toggle");
+  await click("button.tasks-toggle");
+  await waitUntil(async () => (await text(".tasks")).includes("Could not read the tasks"), "the task error");
+  check("a refused list says why", (await text(".tasks")).includes("no route to the node"));
+  await exec(`delete window.__FAIL.guest_tasks; return true`);
 
   // A guest that leaves the listing takes its detail with it and says so.
   await exec(`window.__RESPONSES.list_guests =
