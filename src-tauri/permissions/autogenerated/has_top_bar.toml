@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-has-top-bar"
+description = "Enables the has_top_bar command without any pre-configured scope."
+commands.allow = ["has_top_bar"]
+
+[[permission]]
+identifier = "deny-has-top-bar"
+description = "Denies the has_top_bar command without any pre-configured scope."
+commands.deny = ["has_top_bar"]

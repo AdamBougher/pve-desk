@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-guest-options"
+description = "Enables the guest_options command without any pre-configured scope."
+commands.allow = ["guest_options"]
+
+[[permission]]
+identifier = "deny-guest-options"
+description = "Denies the guest_options command without any pre-configured scope."
+commands.deny = ["guest_options"]

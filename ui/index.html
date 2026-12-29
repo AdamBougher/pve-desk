@@ -148,14 +148,56 @@
   <section id="shell" hidden>
     <header>
       <h1 id="shell-title">Shell</h1>
-      <div class="controls"><button id="shell-close">Close</button></div>
+      <div class="controls">
+        <button id="shell-popout" title="Close this shell and open the guest's shell in its own window">New window</button>
+        <button id="shell-close">Close</button>
+      </div>
     </header>
     <p id="shell-message" role="status" hidden></p>
+    <!-- F48: a VM with no serial port is reached over SSH. -->
+    <form id="ssh-form" autocomplete="off" hidden>
+      <p id="ssh-why"></p>
+      <label>Address <input name="host" list="ssh-addresses" required></label>
+      <datalist id="ssh-addresses"></datalist>
+      <label>Port <input name="port" type="number" min="1" max="65535" value="22" required></label>
+      <label>User <input name="user" required></label>
+      <label>Key file (optional) <input name="keyFile" placeholder="~/.ssh/id_ed25519"></label>
+      <p class="hint">With no key file, your ssh-agent and ~/.ssh keys are tried first.</p>
+      <label>Password, or the key's passphrase (if one is needed)
+        <input name="secret" type="password" autocomplete="off"></label>
+      <label class="check"><input name="remember" type="checkbox"> Remember it in the system keyring</label>
+      <div class="confirm-actions">
+        <button type="submit">Connect</button>
+        <button type="button" id="ssh-forget" hidden>Forget host key and saved password</button>
+      </div>
+    </form>
+    <!-- Shown before any password is sent, like the node's certificate. -->
+    <div id="ssh-hostkey" hidden>
+      <h2>Unknown host key</h2>
+      <p>
+        This guest has not been used from pve-desk at this address. Check that the
+        fingerprint is the guest's own before you continue. On the guest:
+        <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>
+        (use the file for the key type shown).
+      </p>
+      <code id="ssh-fingerprint"></code>
+      <label class="check"><input id="ssh-known" type="checkbox"> Also add it to my ~/.ssh/known_hosts</label>
+      <div class="confirm-actions">
+        <button type="button" id="ssh-trust">Trust and connect</button>
+        <button type="button" id="ssh-cancel">Cancel</button>
+      </div>
+    </div>
     <div id="shell-term"></div>
   </section>
 
   </div>
 
+  <!-- F48: right-click on Shell chooses how the shell opens. -->
+  <div id="shell-menu" role="menu" hidden>
+    <button type="button" role="menuitem" data-how="default">Default shell</button>
+    <button type="button" role="menuitem" data-how="ssh">SSH</button>
+    <button type="button" role="menuitem" data-how="window">In a new window</button>
+  </div>
   <script src="vendor/xterm/xterm.js"></script>
   <script src="vendor/xterm/addon-fit.js"></script>
   <script src="main.js"></script>

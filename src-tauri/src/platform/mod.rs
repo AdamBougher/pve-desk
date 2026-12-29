@@ -12,6 +12,8 @@
 //!   file.
 
 use crate::error::Result;
+use russh::keys::agent::client::{AgentClient, AgentStream};
+use std::future::Future;
 use std::path::Path;
 use tauri::{AppHandle, Url, Webview};
 
@@ -22,6 +24,9 @@ mod linux;
 mod macos;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod windows;
+
+/// A connection to the user's SSH agent, whatever carries it (F48).
+pub type SshAgent = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
 
 #[cfg(target_os = "linux")]
 pub use self::linux::Linux as Os;
@@ -97,4 +102,9 @@ pub trait Platform {
 
     /// A tray icon exists, so closing the window can hide to it (F10).
     fn tray_exists(app: &AppHandle) -> bool;
+
+    // --- SshAgent -------------------------------------------------------
+
+    /// The user's running SSH agent, or `None` if there is none (F48).
+    fn ssh_agent() -> impl Future<Output = Option<SshAgent>> + Send;
 }

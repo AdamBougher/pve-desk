@@ -4,10 +4,11 @@
 use crate::api::{
     self, Changelog, Guest, GuestOption, GuestTask, NodeUpdates, PackageChanges, Session, TaskLog,
 };
-use crate::config::{self, Config, HostConfig};
+use crate::config::{self, Config, GuestSsh, HostConfig};
 use crate::error::{Error, Result};
 use crate::platform::{Os, Platform};
-use crate::shell::{Shells, MAX_WRITE};
+use crate::shell::{Link, Shells, MAX_WRITE};
+use crate::ssh::{self, Opened, Target, Trust};
 use crate::{secrets, spice, AppState};
 use tauri::ipc::Channel;
 use tauri::webview::Cookie;
@@ -50,6 +51,7 @@ async fn fresh_session(state: &State<'_, AppState>) -> Result<(String, Session)>
 fn session_lost(app: &AppHandle, state: &State<'_, AppState>, why: &Error) {
     state.clear();
     app.state::<Shells>().close_all();
+    close_shell_windows(app);
     Os::set_admin_enabled(app, false);
     let _ = app.emit("session-lost", why.to_string());
 }
@@ -305,8 +307,10 @@ pub async fn add_connection(
         realm,
         // Pinned below, once the login proves the certificate was accepted.
         cert_fingerprint: trust_fingerprint.clone(),
-        // `upsert_host` keeps the pins of an entry that already exists.
+        // `upsert_host` keeps the pins and SSH details of an entry that
+        // already exists.
         pinned: Vec::new(),
+        ssh: Vec::new(),
     };
     entry.validate()?;
 
@@ -534,21 +538,29 @@ pub async fn package_changelog(
     }
 }
 
-/// A VM has a shell only through a serial port; say so before opening one.
+/// What opening a shell produced (F28, F48).
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ShellOpen {
+    Opened {
+        id: u32,
+    },
+    /// A VM with no serial port: the page asks how to reach it over SSH.
+    NeedsSsh,
+}
+
+/// A VM has a node shell only through a serial port. `None` means it has
+/// none, and the page offers SSH instead.
 async fn open_shell(
     session: &Session,
     node: &str,
     kind: &str,
     vmid: u32,
-) -> Result<crate::api::ShellSocket> {
+) -> Result<Option<crate::api::ShellSocket>> {
     if kind == "qemu" && !session.has_serial_socket(node, vmid).await? {
-        return Err(Error::Api(
-            "this VM has no serial port, so it has no shell. In Admin, add a Serial \
-             Port (Hardware, Add) of type socket, then restart the VM."
-                .into(),
-        ));
+        return Ok(None);
     }
-    session.open_shell(node, kind, vmid).await
+    session.open_shell(node, kind, vmid).await.map(Some)
 }
 
 /// F28: open a guest's shell. Bytes from the node arrive on `on_data`; the
@@ -556,52 +568,421 @@ async fn open_shell(
 /// one ends the shell before it.
 #[tauri::command]
 pub async fn shell_open(
-    app: AppHandle,
+    webview: tauri::Webview,
     state: State<'_, AppState>,
     shells: State<'_, Shells>,
     node: String,
     kind: String,
     vmid: u32,
     on_data: Channel,
-) -> Result<u32> {
+) -> Result<ShellOpen> {
     let (name, session) = fresh_session(&state).await?;
     let socket = match open_shell(&session, &node, &kind, vmid).await {
         Err(Error::Unauthorized) => match relogin(&state, &name).await {
             Ok(session) => open_shell(&session, &node, &kind, vmid).await,
             Err(e) => {
-                session_lost(&app, &state, &e);
+                session_lost(webview.app_handle(), &state, &e);
                 Err(e)
             }
         },
         other => other,
     }?;
-    Ok(shells.start(app, socket, on_data))
+    Ok(match socket {
+        Some(socket) => ShellOpen::Opened {
+            id: shells.start(
+                webview.app_handle().clone(),
+                webview.label(),
+                Link::Ws(Box::new(socket)),
+                on_data,
+            ),
+        },
+        None => ShellOpen::NeedsSsh,
+    })
+}
+
+/// What the SSH form starts with (F48). No secret: `has_secret` only says one
+/// is in the keyring.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshDefaults {
+    saved: Option<SavedSsh>,
+    /// The guest agent's addresses for the VM, best first. Empty when the
+    /// agent does not answer.
+    addresses: Vec<String>,
+    /// The `~/.ssh/config` block for this guest, matched by its name, then
+    /// by an address (Q48.6).
+    ssh_config: Option<SshConfigHint>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigHint {
+    /// Its `Host` name, to show the user where the values came from.
+    name: String,
+    host: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSsh {
+    host: String,
+    port: u16,
+    user: String,
+    key_file: Option<String>,
+    pinned: bool,
+    has_secret: bool,
+}
+
+/// F48: what to put in the SSH form for one guest. A VM's addresses come
+/// from its guest agent, a container's from the node.
+#[tauri::command]
+pub async fn ssh_defaults(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node: String,
+    kind: String,
+    vmid: u32,
+    guest_name: String,
+) -> Result<SshDefaults> {
+    let lookup = |session: Session| {
+        let (node, kind) = (node.clone(), kind.clone());
+        async move {
+            match kind.as_str() {
+                "lxc" => session.container_addresses(&node, vmid).await,
+                "qemu" => session.agent_addresses(&node, vmid).await,
+                _ => Err(Error::Api(format!("unknown guest type {kind:?}"))),
+            }
+        }
+    };
+    let (name, session) = fresh_session(&state).await?;
+    let saved = config::load()?
+        .and_then(|cfg| cfg.host(&name).ok().and_then(|h| h.ssh_for(vmid).cloned()))
+        .map(|s| SavedSsh {
+            has_secret: secrets::get_ssh_secret(&name, vmid, &s.user)
+                .ok()
+                .flatten()
+                .is_some(),
+            pinned: s.host_key.is_some(),
+            host: s.host,
+            port: s.port,
+            user: s.user,
+            key_file: s.key_file,
+        });
+    // Any answer but "the ticket is bad" means no addresses, not a failure.
+    let addresses = match lookup(session).await {
+        Err(Error::Unauthorized) => match relogin(&state, &name).await {
+            Ok(session) => lookup(session).await.unwrap_or_default(),
+            Err(e) => {
+                session_lost(&app, &state, &e);
+                return Err(e);
+            }
+        },
+        other => other.unwrap_or_default(),
+    };
+    let blocks = ssh::read_ssh_config();
+    let wanted: Vec<&str> = std::iter::once(guest_name.as_str())
+        .chain(addresses.iter().map(String::as_str))
+        .collect();
+    let ssh_config = ssh::find_config(&blocks, &wanted).map(|b| SshConfigHint {
+        name: b.names.first().cloned().unwrap_or_default(),
+        host: b.address().map(str::to_string),
+        user: b.user.clone(),
+        port: b.port,
+    });
+    Ok(SshDefaults {
+        saved,
+        addresses,
+        ssh_config,
+    })
+}
+
+/// The SSH form (F48). No `Debug`: `secret` is a password or a passphrase.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshFields {
+    host: String,
+    port: u16,
+    user: String,
+    #[serde(default)]
+    key_file: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    /// Keep the secret in the keyring (off by default).
+    #[serde(default)]
+    remember: bool,
+    /// Set only after the user confirmed this fingerprint in the prompt.
+    #[serde(default)]
+    trust_fingerprint: Option<String>,
+    /// Also append the key to the user's `~/.ssh/known_hosts`.
+    #[serde(default)]
+    add_known_hosts: bool,
+    cols: u16,
+    rows: u16,
+}
+
+/// What an SSH attempt produced.
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SshOutcome {
+    Opened {
+        id: u32,
+        /// Something that did not stop the shell, such as a `known_hosts` file
+        /// that could not be written.
+        note: Option<String>,
+    },
+    /// The key is new. Nothing was sent to the VM but the key exchange.
+    HostKeyUnverified {
+        fingerprint: String,
+        algorithm: String,
+    },
+    /// The key differs from the pinned one. The connection stopped.
+    HostKeyChanged { pinned: String, seen: String },
+}
+
+/// F48: open an SSH shell on a VM. The host key is checked before any secret
+/// is sent. On success the details are saved with the connection, the key is
+/// pinned, and the secret goes to the keyring only if asked.
+#[tauri::command]
+pub async fn ssh_open(
+    app: AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    shells: State<'_, Shells>,
+    vmid: u32,
+    fields: SshFields,
+    on_data: Channel,
+) -> Result<SshOutcome> {
+    let (name, _) = state.current().ok_or(Error::NotLoggedIn)?;
+    let cfg = config::load()?.ok_or(Error::NotConfigured)?;
+    let entry = GuestSsh {
+        vmid,
+        host: fields.host.trim().to_string(),
+        port: fields.port,
+        user: fields.user.trim().to_string(),
+        key_file: fields
+            .key_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string),
+        host_key: None,
+    };
+    entry.validate()?;
+
+    // A pin applies to the address it was recorded for, and to no other.
+    let pinned = cfg
+        .host(&name)?
+        .ssh_for(vmid)
+        .filter(|s| s.host == entry.host && s.port == entry.port)
+        .and_then(|s| s.host_key.clone());
+    let trust = match (pinned, &fields.trust_fingerprint) {
+        (Some(pin), _) => Trust::Pinned(pin),
+        (None, Some(confirmed)) => Trust::Accept(confirmed.clone()),
+        (None, None) => Trust::Unknown,
+    };
+    // Typed now, or kept earlier. A keyring that does not answer is the same
+    // as nothing kept.
+    let secret = match fields.secret.as_deref().filter(|s| !s.is_empty()) {
+        Some(typed) => Some(typed.to_string()),
+        None => secrets::get_ssh_secret(&name, vmid, &entry.user)
+            .ok()
+            .flatten(),
+    };
+    // `~/.ssh/config` for the typed address or name: its keys go first, and
+    // a `Host` name typed as the address becomes its `HostName` (Q48.6).
+    let blocks = ssh::read_ssh_config();
+    let block = ssh::find_config(&blocks, &[&entry.host]);
+    let target = Target {
+        host: block
+            .and_then(|b| b.address())
+            .unwrap_or(&entry.host)
+            .to_string(),
+        port: entry.port,
+        user: entry.user.clone(),
+        key_file: entry.key_file.clone(),
+        secret,
+        config_keys: block.map(|b| b.identity_files.clone()).unwrap_or_default(),
+    };
+
+    let ready = match ssh::open(&target, trust, fields.cols, fields.rows).await? {
+        Opened::Ready(ready) => *ready,
+        Opened::Unverified {
+            fingerprint,
+            algorithm,
+        } => {
+            return Ok(SshOutcome::HostKeyUnverified {
+                fingerprint,
+                algorithm,
+            })
+        }
+        Opened::Changed { pinned, seen } => return Ok(SshOutcome::HostKeyChanged { pinned, seen }),
+    };
+
+    // Saved after the login worked, from a fresh read: the pins may have
+    // changed while the connection was opening.
+    let mut cfg = config::load()?.ok_or(Error::NotConfigured)?;
+    let host = cfg
+        .hosts
+        .iter_mut()
+        .find(|h| h.name == name)
+        .ok_or_else(|| Error::Config(format!("no connection named {name:?}")))?;
+    host.set_ssh(GuestSsh {
+        host_key: Some(ready.fingerprint.clone()),
+        ..entry.clone()
+    });
+    config::save(&cfg)?;
+
+    let mut notes = vec![format!("Logged in with {}.", ready.via)];
+    if fields.remember {
+        if let Some(secret) = &target.secret {
+            if let Err(e) = secrets::set_ssh_secret(&name, vmid, &entry.user, secret) {
+                notes.push(format!("The secret was not kept: {e}"));
+            }
+        }
+    }
+    if fields.add_known_hosts && fields.trust_fingerprint.is_some() {
+        if let Err(e) = ssh::learn_known_host(&target.host, entry.port, &ready) {
+            notes.push(e.to_string());
+        }
+    }
+    let id = shells.start(app, webview.label(), Link::Ssh(ready.link), on_data);
+    Ok(SshOutcome::Opened {
+        id,
+        note: (!notes.is_empty()).then(|| notes.join(" ")),
+    })
+}
+
+/// F48: forget what is kept for one VM's SSH: the pinned host key, and the
+/// secret in the keyring. The address and user stay.
+#[tauri::command]
+pub fn ssh_forget(state: State<'_, AppState>, vmid: u32) -> Result<()> {
+    let (name, _) = state.current().ok_or(Error::NotLoggedIn)?;
+    let mut cfg = config::load()?.ok_or(Error::NotConfigured)?;
+    let host = cfg
+        .hosts
+        .iter_mut()
+        .find(|h| h.name == name)
+        .ok_or_else(|| Error::Config(format!("no connection named {name:?}")))?;
+    if let Some(user) = host.ssh_for(vmid).map(|s| s.user.clone()) {
+        secrets::delete_ssh_secret(&name, vmid, &user)?;
+    }
+    if host.forget_ssh_key(vmid) {
+        config::save(&cfg)?;
+    }
+    Ok(())
 }
 
 /// F28: keys for a shell. A shell that has ended is not an error.
 #[tauri::command]
-pub fn shell_write(shells: State<'_, Shells>, id: u32, data: String) -> Result<()> {
+pub fn shell_write(
+    webview: tauri::Webview,
+    shells: State<'_, Shells>,
+    id: u32,
+    data: String,
+) -> Result<()> {
     if data.len() > MAX_WRITE {
         return Err(Error::Api("too much text for one write".into()));
     }
-    shells.write(id, data);
+    shells.write(webview.label(), id, data);
     Ok(())
 }
 
 /// F28: the terminal's new size, in characters.
 #[tauri::command]
-pub fn shell_resize(shells: State<'_, Shells>, id: u32, cols: u16, rows: u16) -> Result<()> {
+pub fn shell_resize(
+    webview: tauri::Webview,
+    shells: State<'_, Shells>,
+    id: u32,
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
     if !(1..=1000).contains(&cols) || !(1..=1000).contains(&rows) {
         return Err(Error::Api(format!("not a terminal size: {cols}x{rows}")));
     }
-    shells.resize(id, cols, rows);
+    shells.resize(webview.label(), id, cols, rows);
     Ok(())
 }
 
 /// F28: end a shell. The node's side ends with the websocket.
 #[tauri::command]
-pub fn shell_close(shells: State<'_, Shells>, id: u32) {
-    shells.close(id);
+pub fn shell_close(webview: tauri::Webview, shells: State<'_, Shells>, id: u32) {
+    shells.close(webview.label(), id);
+}
+
+/// Label prefix of the shell windows (F48). Their capability
+/// (`capabilities/shell.json`) names this prefix.
+pub const SHELL_WINDOW: &str = "shell-";
+
+static SHELL_WINDOWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What a shell window opens. Given to its page before it loads.
+#[derive(serde::Serialize)]
+struct ShellTarget<'a> {
+    node: &'a str,
+    kind: &'a str,
+    vmid: u32,
+    name: &'a str,
+}
+
+/// F48: a guest's shell in its own window. The window loads this app's page
+/// in shell mode; its capability allows the shell commands only.
+#[tauri::command]
+pub fn shell_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node: String,
+    kind: String,
+    vmid: u32,
+    name: String,
+) -> Result<()> {
+    state.current().ok_or(Error::NotLoggedIn)?;
+    api::check_node(&node)?;
+    api::check_kind(&kind)?;
+    let n = SHELL_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let target = serde_json::to_string(&ShellTarget {
+        node: &node,
+        kind: &kind,
+        vmid,
+        name: &name,
+    })
+    .map_err(|e| Error::Api(e.to_string()))?;
+    let title = if name.is_empty() {
+        format!("Shell: {vmid}")
+    } else {
+        format!("Shell: {name}")
+    };
+    tauri::WebviewWindowBuilder::new(
+        &app,
+        format!("{SHELL_WINDOW}{n}"),
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    // JSON is a JS expression; the page reads it before main.js runs.
+    .initialization_script(format!("window.__PVE_SHELL = {target};"))
+    .title(title)
+    .inner_size(900.0, 600.0)
+    .build()?;
+    Ok(())
+}
+
+/// F48: a shell window's Close. Closes the window that calls it, and only a
+/// shell window.
+#[tauri::command]
+pub fn close_shell_window(webview: tauri::Webview) -> Result<()> {
+    if webview.label().starts_with(SHELL_WINDOW) {
+        webview.window().close()?;
+    }
+    Ok(())
+}
+
+/// Logout and a lost session close every shell window.
+fn close_shell_windows(app: &AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with(SHELL_WINDOW) {
+            let _ = window.close();
+        }
+    }
 }
 
 /// F7
@@ -735,6 +1116,7 @@ pub fn logout(app: AppHandle) -> Result<()> {
 pub fn end_session(app: &AppHandle) -> Result<()> {
     app.state::<AppState>().clear();
     app.state::<Shells>().close_all();
+    close_shell_windows(app);
     Os::set_admin_enabled(app, false);
     // Closed, not hidden: the webview holds a session cookie, and the next
     // login may be a different connection entirely. A failed close is

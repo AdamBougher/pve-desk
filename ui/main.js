@@ -39,7 +39,7 @@ listen("window-focus", (e) => {
 listen("session-lost", async (e) => {
   clearInterval(refreshTimer);
   refreshTimer = null;
-  endShell({ home: false });
+  endShell();
   // Don't leave a dead panel on screen covering the launcher.
   await invoke("hide_admin_panel").catch(() => {});
   clearGuests();
@@ -334,7 +334,7 @@ function syncPolling() {
 listen("logged-out", () => {
   clearInterval(refreshTimer);
   refreshTimer = null;
-  endShell({ home: false });
+  endShell();
   onHomeTab = true;
   clearGuests();
   showLauncher();
@@ -737,6 +737,27 @@ async function power(g, action, label) {
 function fillPowerCell(td, g) {
   td.replaceChildren();
   const working = isWorking(g);
+  // F28/F48: Shell is in every row, first, so it stays in one place. Only a
+  // running guest has a shell. The entry is read on the press: a guest can
+  // move to another node.
+  const shellButton = document.createElement("button");
+  shellButton.type = "button";
+  shellButton.className = "shell-toggle";
+  shellButton.textContent = "Shell";
+  shellButton.disabled = g.status !== "running";
+  shellButton.title = g.status !== "running" ? "Only a running guest has a shell"
+    : g.kind === "qemu" && !vmSerialShell ? "Opens SSH"
+    : "Right-click to choose the default shell or SSH";
+  shellButton.addEventListener("click", () => {
+    const entry = rowsByKey.get(g.vmid);
+    if (entry) openShell(entry, g.vmid);
+  });
+  shellButton.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const entry = rowsByKey.get(g.vmid);
+    if (entry && !shellButton.disabled) openShellMenu(e, entry, g.vmid);
+  });
+  td.append(shellButton);
   // `hasOwn`, not a bare lookup: g.status comes from the server, and
   // "constructor" would otherwise resolve to something that isn't a list.
   const buttons = Object.hasOwn(POWER_BUTTONS, g.status)
@@ -918,14 +939,7 @@ function buildPanels(entry, vmid, head, parent) {
     (box, list) => drawTasks(box, list, entry, vmid));
   const bar = document.createElement("div");
   bar.className = "panel-bar";
-  // F28: only a running guest has a shell. fillDetail() shows and hides it.
-  const shellButton = document.createElement("button");
-  shellButton.type = "button";
-  shellButton.className = "panel-toggle shell-toggle";
-  shellButton.textContent = "Shell";
-  shellButton.addEventListener("click", () => openShell(entry, vmid));
-  entry.shellButton = shellButton;
-  bar.append(options.button, tasks.button, shellButton);
+  bar.append(options.button, tasks.button);
   head.append(bar);
   parent.append(options.box, tasks.box);
 }
@@ -1081,7 +1095,41 @@ function drawLog(box, log) {
 // neither the ticket nor the socket: Rust does (shell.rs). Bytes arrive on a
 // channel and keys go out through shell_write. One shell at a time, in a view
 // over Home's list; the list keeps its state underneath.
-let shell = null; // { id, term, fit, observer }
+let shell = null; // { id, term, fit, observer, node, kind, vmid, name, trust }
+
+// F48: the shell sits in a row under its guest's line (and its detail, if
+// open), so the list stays in view. syncRows() keeps the row in place when the
+// list sorts or refreshes. In a shell window (`window.__PVE_SHELL`, set by
+// shell_window), the same section fills the window and nothing else runs.
+const shellWindowTarget = window.__PVE_SHELL || null;
+const shellTr = document.createElement("tr");
+shellTr.className = "shell-row";
+const shellTd = document.createElement("td");
+shellTr.append(shellTd);
+// The section's place in index.html. When the row closes, the section goes
+// back here: a section left in a removed row is out of the document, and
+// $("shell") (getElementById) would then find nothing.
+const shellSection = $("shell");
+const shellHome = { parent: shellSection.parentNode, next: shellSection.nextSibling };
+
+function placeShellRow(vmid) {
+  const entry = rowsByKey.get(vmid);
+  if (!entry) return;
+  // `#guests` is the tbody: count the header cells of its table.
+  shellTd.colSpan = $("guests").closest("table").querySelectorAll("thead th").length;
+  if (shellSection.parentNode !== shellTd) shellTd.append(shellSection);
+  const anchor = entry.open && entry.detailTr?.parentNode ? entry.detailTr : entry.tr;
+  if (anchor.nextSibling !== shellTr) anchor.after(shellTr);
+}
+
+// A new channel for each call that may open a shell. Tauri ends a channel
+// when the Rust side drops it, and a call that opens nothing drops it: a
+// channel used again after that delivers nothing (an empty terminal).
+function shellChannel(mine) {
+  const channel = new Channel();
+  channel.onmessage = (data) => mine.term?.write(bytesOf(data));
+  return channel;
+}
 
 function showShellMessage(text) {
   const p = $("shell-message");
@@ -1096,14 +1144,72 @@ function bytesOf(data) {
   return data;
 }
 
-async function openShell(entry, vmid) {
-  if (shell) endShell({ home: false });
+// F49: a VM's serial console (F28) is off for now; a VM's Shell opens SSH.
+// The serial code stays, and the harness tests it with this set to true.
+// Admin's console is the way in when SSH cannot work. See DECISIONS.md.
+let vmSerialShell = false;
+
+// F48: the menu on Shell. "Default shell" is what a click does: the node's
+// shell, or the SSH form for a VM with no serial port. "SSH" goes to SSH.
+let shellMenuFor = null;
+
+function openShellMenu(e, entry, vmid) {
+  const menu = $("shell-menu");
+  shellMenuFor = { entry, vmid };
+  menu.querySelector('[data-how="default"]').hidden = entry.kind === "qemu" && !vmSerialShell;
+  menu.hidden = false;
+  // A keyboard opens it with no pointer position: put it at the button.
+  const at = e.clientX || e.clientY ? e : e.currentTarget.getBoundingClientRect();
+  const x = at.clientX ?? at.left;
+  const y = at.clientY ?? at.bottom;
+  menu.style.left = `${Math.min(x, innerWidth - menu.offsetWidth - 4)}px`;
+  menu.style.top = `${Math.min(y, innerHeight - menu.offsetHeight - 4)}px`;
+  menu.querySelector("button:not([hidden])").focus();
+}
+
+function closeShellMenu() {
+  $("shell-menu").hidden = true;
+  shellMenuFor = null;
+}
+
+$("shell-menu").addEventListener("click", (e) => {
+  const how = e.target.closest("button")?.dataset.how;
+  const target = shellMenuFor;
+  closeShellMenu();
+  if (!how || !target) return;
+  if (how === "window") {
+    const { entry, vmid } = target;
+    openShellWindow({ node: entry.node, kind: entry.kind, vmid, name: entry.name });
+  } else {
+    openShell(target.entry, target.vmid, how);
+  }
+});
+$("shell-menu").addEventListener("keydown", (e) => {
+  const items = [...$("shell-menu").querySelectorAll("button:not([hidden])")];
+  const at = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    items[(at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
+  }
+});
+document.addEventListener("mousedown", (e) => {
+  if (!$("shell-menu").hidden && !e.target.closest("#shell-menu")) closeShellMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("shell-menu").hidden) closeShellMenu();
+});
+addEventListener("blur", closeShellMenu);
+addEventListener("resize", closeShellMenu);
+document.addEventListener("scroll", closeShellMenu, true);
+
+// `how`: "default" asks the node first; "ssh" goes to the SSH form.
+async function openShell(entry, vmid, how = "default") {
+  if (entry.kind === "qemu" && !vmSerialShell) how = "ssh";
+  if (shell) endShell();
   $("shell-title").textContent = `Shell: ${entry.name || vmid}`;
   showShellMessage("Opening the shell…");
-  // Home's poll stops while its list is hidden (syncPolling reads this).
-  $("main").hidden = true;
+  if (!shellWindowTarget) placeShellRow(vmid);
   $("shell").hidden = false;
-  syncPolling();
 
   const term = new Terminal({
     cursorBlink: true,
@@ -1115,21 +1221,27 @@ async function openShell(entry, vmid) {
   term.loadAddon(fit);
   term.open($("shell-term"));
   fit.fit();
-  const channel = new Channel();
-  channel.onmessage = (data) => term.write(bytesOf(data));
-  const mine = { id: null, term, fit, observer: null };
+  const mine = {
+    id: null, term, fit, observer: null, node: entry.node, kind: entry.kind, vmid,
+    name: entry.name || "",
+    trust: null,
+  };
   shell = mine;
 
-  let id;
+  if (how === "ssh") {
+    await showSshForm(mine, "SSH to this guest.");
+    return;
+  }
+
+  let outcome;
   try {
-    id = await invoke("shell_open", {
+    outcome = await invoke("shell_open", {
       node: entry.node,
       kind: entry.kind,
       vmid,
-      onData: channel,
+      onData: shellChannel(mine),
     });
   } catch (e) {
-    // A VM with no serial port lands here, with the node's reason.
     if (shell === mine) {
       term.dispose();
       mine.term = null;
@@ -1138,40 +1250,243 @@ async function openShell(entry, vmid) {
     }
     return;
   }
+  if (outcome.status === "needs_ssh") {
+    if (shell === mine) await showSshForm(mine, "This VM has no serial port, so its shell opens over SSH.");
+    return;
+  }
+  attachShell(mine, outcome.id);
+}
+
+// The shell is open: show the terminal and connect its keys and size.
+function attachShell(mine, id, note) {
   // Closed while it was still opening.
   if (shell !== mine) {
     invoke("shell_close", { id }).catch(() => {});
     return;
   }
+  const { term, fit } = mine;
   mine.id = id;
-  showShellMessage("");
+  showShellMessage(note);
+  $("shell-term").hidden = false;
   term.onData((data) => invoke("shell_write", { id, data }).catch(() => {}));
   term.onResize(({ cols, rows }) => invoke("shell_resize", { id, cols, rows }).catch(() => {}));
+  fit.fit();
   invoke("shell_resize", { id, cols: term.cols, rows: term.rows }).catch(() => {});
   mine.observer = new ResizeObserver(() => fit.fit());
   mine.observer.observe($("shell-term"));
   term.focus();
 }
 
+// ---- F48: SSH, for a VM with no serial port ----
+
+// Hide the form and the prompt, and drop what was typed. The password must
+// not stay in the page once it has been used.
+function resetSsh() {
+  $("ssh-form").reset();
+  $("ssh-form").hidden = true;
+  $("ssh-hostkey").hidden = true;
+  $("ssh-known").checked = false;
+  $("ssh-forget").hidden = true;
+  $("ssh-addresses").replaceChildren();
+}
+
+// Saved details win, because the user confirmed them. Otherwise the guest
+// agent's first address is offered (Q48.2).
+async function showSshForm(mine, why) {
+  $("ssh-why").textContent = why;
+  $("shell-term").hidden = true;
+  showShellMessage("Looking up the guest's address…");
+  let defaults = { saved: null, addresses: [] };
+  let failed = "";
+  try {
+    defaults = await invoke("ssh_defaults", {
+      node: mine.node, kind: mine.kind, vmid: mine.vmid, guestName: mine.name,
+    });
+  } catch (e) {
+    failed = `Could not look up the guest's address: ${e}`;
+  }
+  if (shell !== mine) return;
+  const { saved, addresses } = defaults;
+  // F48 Q48.6: a ~/.ssh/config block for this guest fills what is not saved.
+  const conf = defaults.sshConfig;
+  const f = $("ssh-form").elements;
+  f.host.value = saved?.host ?? conf?.host ?? addresses[0] ?? "";
+  f.port.value = saved?.port ?? conf?.port ?? 22;
+  f.user.value = saved?.user ?? conf?.user ?? "";
+  f.keyFile.value = saved?.keyFile ?? "";
+  f.secret.placeholder = saved?.hasSecret ? "Saved in the keyring" : "";
+  $("ssh-addresses").replaceChildren(...addresses.map((a) => {
+    const option = document.createElement("option");
+    option.value = a;
+    return option;
+  }));
+  $("ssh-forget").hidden = !(saved?.pinned || saved?.hasSecret);
+  // Known details (an earlier login, or ~/.ssh/config): connect at once,
+  // with the keys and the keyring. The form shows only if that fails. A new
+  // host key still stops for the user's decision.
+  const source = saved ? "the saved details"
+    : conf ? `"Host ${conf.name}" from ~/.ssh/config` : null;
+  if (!failed && source && f.host.value && f.user.value) {
+    mine.auto = source;
+    $("ssh-form").hidden = true;
+    connectSsh();
+    return;
+  }
+  showSshFormNow(mine, failed);
+}
+
+function showSshFormNow(mine, message) {
+  mine.auto = null;
+  const f = $("ssh-form").elements;
+  $("ssh-hostkey").hidden = true;
+  $("ssh-form").hidden = false;
+  showShellMessage(message);
+  (f.host.value ? (f.user.value ? f.secret : f.user) : f.host).focus();
+}
+
+async function connectSsh() {
+  const mine = shell;
+  if (!mine || mine.id != null) return;
+  const form = $("ssh-form");
+  const f = form.elements;
+  const at = `${f.host.value.trim()} ${f.port.value}`;
+  // A confirmed key holds for this address only, so that a mistyped password
+  // does not ask about the key again.
+  const trust = mine.trust?.at === at ? mine.trust : null;
+  const submit = form.querySelector("button[type=submit]");
+  submit.disabled = true;
+  $("ssh-hostkey").hidden = true;
+  form.hidden = !!mine.auto;
+  showShellMessage(mine.auto ? `Connecting with ${mine.auto}…` : "Connecting…");
+  let outcome;
+  try {
+    outcome = await invoke("ssh_open", {
+      vmid: mine.vmid,
+      fields: {
+        host: f.host.value,
+        port: Number(f.port.value),
+        user: f.user.value,
+        keyFile: f.keyFile.value || null,
+        secret: f.secret.value || null,
+        remember: f.remember.checked,
+        trustFingerprint: trust?.fingerprint ?? null,
+        addKnownHosts: trust?.known ?? false,
+        cols: mine.term.cols,
+        rows: mine.term.rows,
+      },
+      onData: shellChannel(mine),
+    });
+  } catch (e) {
+    if (shell !== mine) return;
+    if (mine.auto) {
+      showSshFormNow(mine, `Could not connect with ${mine.auto}: ${e}. Check the form, then Connect.`);
+    } else {
+      showShellMessage(`Could not connect: ${e}`);
+    }
+    return;
+  } finally {
+    submit.disabled = false;
+  }
+  if (outcome.status === "opened") {
+    if (shell === mine) resetSsh();
+    attachShell(mine, outcome.id, outcome.note);
+    return;
+  }
+  if (shell !== mine) return;
+  if (outcome.status === "host_key_unverified") {
+    mine.pending = { at, fingerprint: outcome.fingerprint };
+    $("ssh-fingerprint").textContent = `${outcome.algorithm}  ${outcome.fingerprint}`;
+    form.hidden = true;
+    $("ssh-hostkey").hidden = false;
+    showShellMessage("");
+    return;
+  }
+  // host_key_changed: no way to accept it here, on purpose (Q48.4).
+  mine.trust = null;
+  showSshFormNow(mine, ""); // the form holds Forget
+  showShellMessage(
+    `The VM's host key changed, so the connection stopped and no password was sent. ` +
+    `Expected ${outcome.pinned}, got ${outcome.seen}. If you know why (a reinstall, for ` +
+    `example), forget the old key and connect again.`);
+}
+
+$("ssh-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  connectSsh();
+});
+
+$("ssh-trust").addEventListener("click", () => {
+  if (!shell?.pending) return;
+  shell.trust = { ...shell.pending, known: $("ssh-known").checked };
+  shell.pending = null;
+  connectSsh();
+});
+
+$("ssh-cancel").addEventListener("click", () => {
+  if (shell) {
+    shell.pending = null;
+    shell.auto = null;
+  }
+  $("ssh-hostkey").hidden = true;
+  $("ssh-form").hidden = false;
+  showShellMessage("Not connected: the host key was not trusted.");
+});
+
+$("ssh-forget").addEventListener("click", async () => {
+  const mine = shell;
+  if (!mine) return;
+  try {
+    await invoke("ssh_forget", { vmid: mine.vmid });
+  } catch (e) {
+    if (shell === mine) showShellMessage(`Could not forget it: ${e}`);
+    return;
+  }
+  if (shell !== mine) return;
+  mine.trust = null;
+  $("ssh-forget").hidden = true;
+  $("ssh-form").elements.secret.placeholder = "";
+  showShellMessage("Forgotten. The next connection asks about the host key.");
+});
+
 // Close the shell. `home` brings Home's list back; a logout or a lost
 // session shows the launcher instead, so they pass false.
-function endShell({ home = true } = {}) {
+function endShell() {
   const s = shell;
   shell = null;
+  if (shellSection.parentNode === shellTd) {
+    shellHome.parent.insertBefore(shellSection, shellHome.next);
+  }
+  shellTr.remove();
   if (!s) return;
   s.observer?.disconnect();
   if (s.id != null) invoke("shell_close", { id: s.id }).catch(() => {});
   s.term?.dispose();
   $("shell-term").replaceChildren();
+  $("shell-term").hidden = false;
+  resetSsh();
   showShellMessage("");
   $("shell").hidden = true;
-  if (home) {
-    $("main").hidden = false;
-    syncPolling();
-  }
 }
 
-$("shell-close").addEventListener("click", () => endShell());
+$("shell-close").addEventListener("click", () => {
+  endShell();
+  if (shellWindowTarget) invoke("close_shell_window").catch(() => {});
+});
+
+// F48: the guest's shell in its own window. This shell closes: the window
+// opens a new one (a shell cannot move between webviews).
+function openShellWindow(target) {
+  invoke("shell_window", {
+    node: target.node, kind: target.kind, vmid: target.vmid, name: target.name || "",
+  }).catch((e) => status(`Could not open a shell window: ${e}`));
+}
+
+$("shell-popout").addEventListener("click", () => {
+  const s = shell;
+  if (!s) return;
+  endShell();
+  openShellWindow(s);
+});
 
 // The node ended the shell (the user typed exit, the guest stopped, the
 // connection dropped). Keep what is on screen; say why. A shell this page
@@ -1184,7 +1499,6 @@ listen("shell-closed", (e) => {
 // Diffed the same way patchRow() diffs its cells (F22): an open detail whose
 // values round to the same text writes nothing on a refresh.
 function fillDetail(entry, g) {
-  entry.shellButton.hidden = g.status !== "running";
   const values = {
     uptime: fmtUptime(g.uptime),
     disk: diskText(g),
@@ -1339,6 +1653,12 @@ function syncRows() {
     } else if (entry.detailTr?.parentNode) {
       entry.detailTr.remove();
     }
+    // F48: an inline shell is part of its guest's position too.
+    if (shell && !shellWindowTarget && shell.vmid === g.vmid && shellTr.parentNode) {
+      const afterRow = prevTr.nextSibling;
+      if (afterRow !== shellTr) tbody.insertBefore(shellTr, afterRow);
+      prevTr = shellTr;
+    }
   }
   for (const [key, entry] of rowsByKey) {
     if (!seen.has(key)) {
@@ -1350,6 +1670,10 @@ function syncRows() {
       entry.tr.remove();
       entry.detailTr?.remove();
       rowsByKey.delete(key);
+      if (shell && !shellWindowTarget && shell.vmid === key) {
+        note = `${entry.name || key} is no longer listed — its shell closed.`;
+        endShell();
+      }
     }
   }
   applyFilter();
@@ -1579,5 +1903,13 @@ $("updates-check").addEventListener("click", checkUpdates);
 // ---- F16: always start on the launcher, never auto-connect ----
 // F26: the remembered sort is read once here, before any list exists, so the
 // first refresh is already in the right order.
-loadSort();
-showLauncher();
+if (shellWindowTarget) {
+  // F48: a shell window. Its capability allows the shell commands only, so
+  // nothing of Home or the launcher may start here.
+  document.body.classList.add("shell-window");
+  $("shell-popout").hidden = true;
+  openShell(shellWindowTarget, shellWindowTarget.vmid);
+} else {
+  loadSort();
+  showLauncher();
+}

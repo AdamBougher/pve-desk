@@ -1892,6 +1892,98 @@ then sends `user:ticket\n` within 10 s and the node answers `OK`. After that,
 input is `0:<byte length>:<data>`, a resize is `1:<cols>:<rows>:`, and `2` is a
 keep-alive that the node ignores. Both calls need `VM.Console` on the guest.
 
+### SSH into a VM that has no serial port (F48, 2026-12-17)
+**Q48.1: in the app, with `russh`.** Rust opens the SSH session and sends its
+bytes through the channel and terminal view of F28, so the view and its tests
+are reused, and the app controls the host key check. New crate: `russh`
+(Apache-2.0). Rejected: the system `ssh` in a pty (a pty crate, `ssh` must be
+installed, differs on Windows, and a password prompt inside the pty cannot use
+our keyring) and an external terminal (not in Home, so it misses the goal).
+
+**Q48.2: the guest agent first, then a form.** One call on the press asks the
+agent for the VM's addresses and fills the form with the first one. The
+address, port and user are saved per guest in `config.toml` next to the pins
+(no secret in them). F25 Q25.2 rejected the agent lookup for the list because
+it fails on every guest without the agent; here it runs on one press, and an
+empty form is the fallback.
+
+**Q48.3: a password or a key file.** The key file path is saved; the key stays
+where it is. A password or a key passphrase goes to the keyring only if the
+user ticks Remember (off by default), and is otherwise used once and dropped.
+`CLAUDE.md`'s secret rule now names SSH secrets. Rejected for now: password
+only (many cloud images refuse password login). ssh-agent was rejected here
+too, then added by Q48.5. "No SSH keys" in Project-level above means the app signs in to the
+Proxmox node with a password; it is not about a guest.
+
+**Q48.4: the host key is pinned per guest, and offered to `known_hosts`.** The
+first connect shows the SHA256 fingerprint (the form `ssh` prints) and the user
+decides before any secret is sent. The accepted fingerprint is saved with the
+guest's SSH fields. A different key stops the connection; there is no
+one-click accept, and the user removes the pin to trust the new key. The same
+prompt can also append the key to the user's `~/.ssh/known_hosts` (off by
+default; append only, and nothing is read from that file). The user asked for
+this on 2026-12-17.
+
+**SSH for every guest, on a right-click.** The user asked on 2026-12-17 that
+every guest, containers too, can use SSH. A right-click on Shell shows
+"Default shell" (what a click does) and "SSH". A click does not change, so the
+node's shell stays one press away. The choice is not saved. A container has no
+guest agent, so its addresses come from `GET /nodes/{node}/lxc/{vmid}/interfaces`
+(`VM.Audit`). Which fields that endpoint returns was not checked against a
+node: the parser reads both `inet`/`inet6` text and agent-style `ip-addresses`.
+
+**Q48.5: the user's own keys are tried first.** The user asked on
+2026-12-17 that the app look for their SSH keys and try them. With no key
+file in the form, the login tries, in this order: the keys in the running
+ssh-agent, then `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa` (with no
+passphrase, or with the typed secret as the passphrase), then the password.
+At most 5 keys are tried, because OpenSSH's `MaxAuthTries` is 6 and the
+password needs one. A key file in the form is the only key tried. The page
+says how the login was made, and a refusal lists what was tried. The agent
+is reached through `Platform::ssh_agent`: `SSH_AUTH_SOCK` on Linux and macOS,
+the OpenSSH named pipe on Windows (Pageant is not tried). Rejected: key files
+only (a key that has a passphrase and is unlocked in the agent would need it
+typed again) and the agent only (nothing works when no agent runs).
+
+**Q48.6: `~/.ssh/config` is read.** On 2026-12-17 the user's Media VM refused
+the login: its key is `~/.ssh/id_ed25519_home` and its user `adam`, and only a
+`Host "Media"` block in `~/.ssh/config` names them. The app now reads that file
+(read only; `Host`, `HostName`, `User`, `Port`, `IdentityFile`; a `Match`
+block, `Include`, wildcard patterns and `%` tokens are skipped; the first
+value wins, as in `ssh`). A block matches the guest by its name (any case) or
+by an address, and fills the form where nothing is saved. On login, the block
+for the typed address or `Host` name is found again; its `IdentityFile`s are
+tried before the agent, and a `Host` name typed as the address connects to
+its `HostName`. When the details are known (saved after an earlier login, or from a
+`~/.ssh/config` block), SSH connects at once with the keys and the keyring,
+with no form (the user asked for this on 2026-12-17). The form shows only when
+that try fails, with the reason. A new host key still stops for the prompt. Rejected: trying every key in `~/.ssh` (the form gets no user
+or port, and more keys use up the server's tries).
+
+OpenSSH 9.8 and later penalise an address after failed logins
+(`PerSourcePenalties`): many wrong tries can block this computer from the
+guest for some time. The first runs of the test below hit it.
+
+**Tested against OpenSSH, not yet a VM.** The test `a_real_server` in `ssh.rs`
+is ignored by default because it needs an `sshd`; its comment gives the
+variables. It ran on 2026-12-17 against a temporary `sshd` on 127.0.0.1: an
+unknown key and a changed key both stop before the login, and a key file with a
+passphrase opens a shell. A temporary `sshd` that is not root cannot check a
+password, so only a refused password was seen there. Q48.5 ran there too: no
+key, a key with a passphrase and none typed, a working `~/.ssh/id_ecdsa`, and
+a key in a temporary ssh-agent.
+
+### The VM serial console is off (F49, 2026-12-17)
+The user turned the VM serial console (F28's `serial0` path) off: a VM's Shell
+opens SSH (F48), and the right-click menu of a VM offers SSH only. Admin's
+console is the way in when SSH cannot work. Containers keep the node shell,
+which is not a serial port. The code stays, behind `vmSerialShell` in
+`ui/main.js`; the harness turns it on to keep testing F28. Issue F49 holds the
+question of turning it on again. What only the serial console gives: access
+when the guest's network or `sshd` is broken, the boot messages, and no account
+on the guest. What it lacks: the guest does not learn the terminal size, it is
+one shared console, and most VMs have no `serial0`.
+
 ## Cut and superseded features
 
 **F1. First-run setup** `[-]` Superseded by F16. There is no separate

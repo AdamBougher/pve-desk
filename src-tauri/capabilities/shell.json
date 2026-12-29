@@ -1,0 +1,20 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "shell-window",
+  "description": "F48: a guest's shell in its own window (labels shell-1, shell-2, ...). The page is this app's own index.html in shell mode. It may open and drive one shell and close its own window; it may not list, change or power anything. Events: listen only, for shell-closed.",
+  "webviews": [
+    "shell-*"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-shell-open",
+    "allow-ssh-defaults",
+    "allow-ssh-open",
+    "allow-ssh-forget",
+    "allow-shell-write",
+    "allow-shell-resize",
+    "allow-shell-close",
+    "allow-close-shell-window"
+  ]
+}

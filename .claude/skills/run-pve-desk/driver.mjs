@@ -112,7 +112,11 @@ const FIXTURES = {
   ],
   task_log: { total: 3, lines: ["INFO: starting", "ERROR: <b>disk full</b>", "INFO: end"] },
   // F28: a shell's number. The rest return nothing.
-  shell_open: 7,
+  shell_open: { status: "opened", id: 7 },
+  // F48: no saved details, and two addresses from the guest agent.
+  ssh_defaults: { saved: null, addresses: ["192.168.1.50", "2001:db8::5"] },
+  ssh_open: { status: "host_key_unverified", fingerprint: "SHA256:abc", algorithm: "ssh-ed25519" },
+  ssh_forget: null,
   shell_write: null,
   shell_resize: null,
   shell_close: null,
@@ -162,23 +166,39 @@ window.__LISTENERS = {};
 // hang has to be in place before main.js's showLauncher() runs.
 window.__HANG_PROBE = new URLSearchParams(location.search).get("hangprobe");
 // F28: shell_open hands the page a channel; the test pushes bytes through the
-// last one, as Rust would.
+// last one, as Rust would. As in Tauri, a channel ends when the Rust side drops
+// it: here, when its call settles with anything but an opened shell. An ended
+// channel delivers nothing (tauri ipc/channel.rs, "the last clone").
 window.__CHANNELS = [];
 window.__TAURI__ = {
   core: {
     Channel: class {
-      constructor() { this.onmessage = null; window.__CHANNELS.push(this); }
+      constructor() {
+        this.ended = false;
+        let handler = null;
+        Object.defineProperty(this, "onmessage", {
+          get: () => (this.ended ? () => {} : handler),
+          set: (f) => { handler = f; },
+        });
+        window.__CHANNELS.push(this);
+      }
     },
     invoke(cmd, args) {
       // A channel cannot be serialised for the test; it is named instead.
       const shown = args && Object.fromEntries(Object.entries(args).map(([k, v]) =>
         [k, v instanceof window.__TAURI__.core.Channel ? "<channel>" : v]));
-      window.__CALLS.push({ cmd, args: shown });
-      if (cmd in window.__FAIL) return Promise.reject(window.__FAIL[cmd]);
+      const chans = Object.values(args || {}).filter((v) => v instanceof window.__TAURI__.core.Channel);
+      window.__CALLS.push({ cmd, args: shown, channels: chans.map((c) => window.__CHANNELS.indexOf(c)) });
+      const end = () => chans.forEach((c) => { c.ended = true; });
+      if (cmd in window.__FAIL) {
+        end();
+        return Promise.reject(window.__FAIL[cmd]);
+      }
       if (cmd === "probe_connection" && args && args.name === window.__HANG_PROBE) {
         return new Promise(() => {}); // never settles, like an unroutable host
       }
       const r = window.__RESPONSES[cmd];
+      if (!(r && r.status === "opened")) end();
       return Promise.resolve(r === undefined ? null : r);
     },
   },
@@ -343,7 +363,7 @@ const count = (sel) => exec(`return document.querySelectorAll(arguments[0]).leng
 const text = (sel) =>
   exec(`var e=document.querySelector(arguments[0]);return e?e.textContent.trim():null`, [sel]);
 const visible = (sel) =>
-  exec(`var e=document.querySelector(arguments[0]);return !!e && !e.hidden && e.offsetParent!==null`, [sel]);
+  exec(`var e=document.querySelector(arguments[0]);return !!e && getComputedStyle(e).display!=='none' && e.getClientRects().length>0`, [sel]);
 
 async function click(sel) {
   // element/click refuses anything it thinks is not interactable, and a few
@@ -543,14 +563,14 @@ async function smoke() {
     (await exec(
       `return [...document.querySelectorAll("#guests tr")]
          .find(r=>r.textContent.includes("truenas"))
-         .querySelectorAll("td.actions button").length`,
+         .querySelectorAll("td.actions button:not(.shell-toggle)").length`,
     )) === 2,
   );
   check(
     "stopped guest has Start only",
     (await exec(
       `var r=[...document.querySelectorAll("#guests tr")].find(r=>r.textContent.includes("docker"));
-       var b=r.querySelectorAll("td.actions button");
+       var b=r.querySelectorAll("td.actions button:not(.shell-toggle)");
        return b.length===1 && b[0].textContent.trim()==="Start"`,
     )),
   );
@@ -559,7 +579,7 @@ async function smoke() {
     (await exec(
       `return [...document.querySelectorAll("#guests tr")]
          .find(r=>r.textContent.includes("paused-vm"))
-         .querySelectorAll("td.actions button").length`,
+         .querySelectorAll("td.actions button:not(.shell-toggle)").length`,
     )) === 0,
   );
 
@@ -619,7 +639,7 @@ async function smoke() {
     // Scoped to td.actions: F25 added a disclosure button to the ID cell, so
     // a bare "button" here would tag that one instead — which is never
     // rebuilt, and the check below would pass while testing nothing.
-    docker.querySelector("td.actions button").dataset.probe = "original-button";
+    docker.querySelector("td.actions button:not(.shell-toggle)").dataset.probe = "original-button";
   `);
 
   // An identical refresh: same fixture, re-fetched. Click Refresh directly
@@ -632,7 +652,7 @@ async function smoke() {
   );
   check(
     "identical refresh: power button not rebuilt",
-    (await exec(`return [...document.querySelectorAll("#guests tr")].find(r=>r.textContent.includes("docker")).querySelector("td.actions button").dataset.probe`)) === "original-button",
+    (await exec(`return [...document.querySelectorAll("#guests tr")].find(r=>r.textContent.includes("docker")).querySelector("td.actions button:not(.shell-toggle)").dataset.probe`)) === "original-button",
   );
 
   // Now change ONE guest (docker: stopped -> running) and refresh again.
@@ -650,7 +670,7 @@ async function smoke() {
     "single guest change: its status and buttons updated",
     (await exec(
       `var r=[...document.querySelectorAll("#guests tr")].find(r=>r.textContent.includes("docker"));
-       var b=[...r.querySelectorAll("td.actions button")].map(x=>x.textContent.trim());
+       var b=[...r.querySelectorAll("td.actions button:not(.shell-toggle)")].map(x=>x.textContent.trim());
        return r.querySelector(".light").getAttribute("aria-label")==="Running" && b.join(",")==="Shutdown,Stop"`,
     )),
   );
@@ -873,23 +893,27 @@ async function smoke() {
   await exec(`delete window.__FAIL.guest_tasks; return true`);
 
   console.log("a guest's shell (F28)");
+  // F49: the VM serial console is off in the app; these sections test it on.
+  await exec(`vmSerialShell = true; return true`);
   const shellCalls = async (cmd) => (await calls()).filter((c) => c.cmd === cmd);
-  const shellButtons = () => exec(`return [...document.querySelectorAll("#guests tr.detail")]
-    .map(r => r.querySelector("button.shell-toggle").hidden)`);
-  check("a running guest has a Shell button", JSON.stringify(await shellButtons()) === "[false]",
-    JSON.stringify(await shellButtons()));
-  // Guest 103 is stopped in the fixtures, whatever the earlier sections did to 101.
-  const toggle103 = `[...document.querySelectorAll("#guests tr:not(.detail)")]
-      .find(r => r.querySelector("button.disclose").textContent.trim() === "103")
-      .querySelector("button.disclose")`;
-  await exec(`${toggle103}.click(); return true`);
-  check("a stopped guest has none", JSON.stringify(await shellButtons()) === "[false,true]",
-    JSON.stringify(await shellButtons()));
-  await exec(`${toggle103}.click(); return true`);
+  // Shell is in every row's Power column, disabled unless the guest runs.
+  const shellButtonOf = (vmid) => exec(`var r=[...document.querySelectorAll("#guests tr:not(.detail)")]
+      .find(r => r.querySelector("button.disclose").textContent.trim() === arguments[0]);
+    var b=r && r.querySelector("td.actions button.shell-toggle");
+    return b ? (b.disabled ? "disabled" : "enabled") : "none"`, [String(vmid)]);
+  check("a running guest's row has Shell, with no detail open", (await shellButtonOf(100)) === "enabled",
+    await shellButtonOf(100));
+  check("a stopped guest's row shows it disabled", (await shellButtonOf(103)) === "disabled",
+    await shellButtonOf(103));
+  check("the detail has no Shell button now", (await count("#guests tr.detail button.shell-toggle")) === 0);
   check("no shell was opened before the press", (await shellCalls("shell_open")).length === 0);
-  await click("button.shell-toggle:not([hidden])");
+  await click("button.shell-toggle:not([disabled])");
   await waitUntil(async () => (await count("#shell-term .xterm")) === 1, "the terminal");
-  check("the shell view replaces the list", (await visible("#shell")) && !(await visible("#main")));
+  // F48: the shell opens in a row under its guest; the list stays in view.
+  check("the shell opens in a row under its guest, across every column",
+    (await visible("#shell")) && (await visible("#main")) && await exec(`var td=document.querySelector("tr.shell-row > td");
+      return !!td && td.contains(document.getElementById("shell"))
+        && td.colSpan === td.closest("table").querySelectorAll("thead th").length`));
   check("the title names the guest", (await text("#shell-title")).includes("truenas"));
   const opened = (await shellCalls("shell_open"))[0]?.args ?? {};
   check("the page sends node, type, VMID and a channel only",
@@ -905,7 +929,7 @@ async function smoke() {
   await waitUntil(async () => (await firstLine()).includes("hello"), "node output");
   check("bytes from the node reach the terminal, UTF-8 intact", (await firstLine()) === "hello \u00e9 world",
     await firstLine());
-  check("the poll stopped with the list hidden", await exec(`return !!document.querySelector("#main").hidden`));
+  check("the list keeps its poll under an inline shell", await exec(`return refreshTimer !== null`));
   await pressKeys("ls");
   await waitUntil(async () => (await shellCalls("shell_write")).length >= 2, "keys", 3000)
     .catch(() => {});
@@ -928,16 +952,196 @@ async function smoke() {
     JSON.stringify((await shellCalls("shell_close")).map((c) => c.args)) === JSON.stringify([{ id: 7 }]));
   check("Close brings the list back, and the terminal is gone",
     (await visible("#main")) && !(await visible("#shell")) && (await count("#shell-term .xterm")) === 0);
+  // The section lives in the shell row; closing the row must not take the
+  // section out of the page, or the next Shell finds no #shell.
+  check("a closed shell's section stays in the page",
+    await exec(`return document.contains(document.getElementById("shell"))`));
+  await click("button.shell-toggle:not([disabled])");
+  await waitUntil(async () => (await count("#shell-term .xterm")) === 1, "the terminal again");
+  await click("button.shell-toggle:not([disabled])");
+  await waitUntil(async () => (await count("#shell-term .xterm")) === 1, "the terminal a third time");
+  check("Shell opens again after Close, and again while one is open",
+    (await visible("#shell")) && (await count("tr.shell-row")) === 1);
+  await click("#shell-close");
 
-  // A VM with no serial port: the node's reason, and no terminal.
-  await exec(`window.__FAIL.shell_open = "this VM has no serial port, so it has no shell."; return true`);
-  await click("button.shell-toggle:not([hidden])");
+  // A refusal: the node's reason, and no terminal.
+  await exec(`window.__FAIL.shell_open = "the account needs VM.Console on /vms/100"; return true`);
+  await click("button.shell-toggle:not([disabled])");
   await waitUntil(async () => (await text("#shell-message")).includes("Could not open"), "the reason");
   check("a refused shell says why",
-    (await text("#shell-message")).includes("no serial port") && (await count("#shell-term .xterm")) === 0);
+    (await text("#shell-message")).includes("VM.Console") && (await count("#shell-term .xterm")) === 0);
   await click("#shell-close");
   await exec(`delete window.__FAIL.shell_open; return true`);
   check("and Close still returns to the list", await visible("#main"));
+
+  console.log("SSH into a VM with no serial port (F48)");
+  const sshCalls = async () => (await calls()).filter((c) => c.cmd === "ssh_open").map((c) => c.args);
+  const field = (name) => exec(`return document.querySelector("#ssh-form").elements[arguments[0]].value`, [name]);
+  await setResponse("shell_open", { status: "needs_ssh" });
+  await click("button.shell-toggle:not([disabled])");
+  await waitUntil(() => visible("#ssh-form"), "the SSH form");
+  check("the form replaces the terminal", !(await visible("#shell-term")));
+  check("the host key prompt is not drawn yet", !(await visible("#ssh-hostkey")));
+  check("the guest agent's first address is offered", (await field("host")) === "192.168.1.50");
+  check("its other addresses can be picked", (await count("#ssh-addresses option")) === 2);
+  check("Remember is off to start with",
+    !(await exec(`return document.querySelector("#ssh-form").elements.remember.checked`)));
+  check("nothing to forget yet", !(await visible("#ssh-forget")));
+  await type('#ssh-form [name="user"]', "adam");
+  await type('#ssh-form [name="secret"]', "hunter2");
+  await click('#ssh-form button[type="submit"]');
+  await waitUntil(() => visible("#ssh-hostkey"), "the host key prompt");
+  check("an unknown host key shows its type and fingerprint",
+    (await text("#ssh-fingerprint")).includes("ssh-ed25519") && (await text("#ssh-fingerprint")).includes("SHA256:abc"));
+  const firstTry = (await sshCalls())[0];
+  check("the first try trusts nothing",
+    firstTry.fields.trustFingerprint === null && firstTry.fields.addKnownHosts === false);
+  await click("#ssh-cancel");
+  check("Cancel returns to the form and sends nothing more",
+    (await visible("#ssh-form")) && (await sshCalls()).length === 1);
+
+  await click('#ssh-form button[type="submit"]');
+  await waitUntil(() => visible("#ssh-hostkey"), "the prompt again");
+  await exec(`document.querySelector("#ssh-known").checked = true; return true`);
+  await exec(`window.__FAIL.ssh_open = "the VM refused the login"; return true`);
+  await click("#ssh-trust");
+  await waitUntil(async () => (await text("#shell-message")).includes("refused the login"), "the refusal");
+  const trusted = (await sshCalls()).at(-1);
+  check("Trust sends the fingerprint the user saw, and the known_hosts choice",
+    trusted.fields.trustFingerprint === "SHA256:abc" && trusted.fields.addKnownHosts === true);
+  check("a refused login keeps the form", await visible("#ssh-form"));
+  await exec(`delete window.__FAIL.ssh_open; return true`);
+  await type('#ssh-form [name="host"]', "192.168.1.99");
+  await click('#ssh-form button[type="submit"]');
+  await waitUntil(() => visible("#ssh-hostkey"), "the prompt for another address");
+  check("trust does not carry over to another address",
+    (await sshCalls()).at(-1).fields.trustFingerprint === null);
+
+  await setResponse("ssh_open", { status: "opened", id: 9, note: null });
+  await click("#ssh-trust");
+  await waitUntil(() => visible("#shell-term"), "the SSH terminal");
+  const lastTry = (await sshCalls()).at(-1);
+  check("the page sends the VMID, the form and a channel only",
+    Object.keys(lastTry).sort().join() === "fields,onData,vmid" && lastTry.vmid === 100 &&
+      lastTry.fields.cols > 0 && lastTry.fields.rows > 0);
+  check("the form is gone, and the password with it",
+    !(await visible("#ssh-form")) && (await field("secret")) === "");
+  await waitUntil(async () => (await shellCalls("shell_resize")).some((c) => c.args.id === 9), "its size");
+  check("the form is not drawn over an open shell", !(await visible("#ssh-form")));
+  check("the terminal drives the SSH shell", (await shellCalls("shell_resize")).at(-1).args.id === 9);
+  await click("#shell-close");
+  check("Close ends the SSH shell", (await shellCalls("shell_close")).at(-1).args.id === 9);
+
+  // Q48.6: a ~/.ssh/config block fills the form and connects at once.
+  const mediaDefaults = {
+    saved: null,
+    addresses: ["192.168.1.50"],
+    sshConfig: { name: "Media", host: "192.168.1.10", user: "adam", port: 2222 },
+  };
+  await setResponse("ssh_defaults", mediaDefaults);
+  await setResponse("ssh_open", { status: "opened", id: 11, note: "Logged in with ~/.ssh/id_home." });
+  let sshBefore = (await sshCalls()).length;
+  await click("button.shell-toggle:not([disabled])");
+  await waitUntil(() => visible("#shell-term"), "the shell, with no form");
+  const auto = (await sshCalls()).at(-1);
+  check("known details connect at once, with no form and no secret",
+    (await sshCalls()).length === sshBefore + 1 && auto.fields.host === "192.168.1.10" &&
+      auto.fields.user === "adam" && auto.fields.port === 2222 && auto.fields.secret === null &&
+      !(await visible("#ssh-form")));
+  check("and say how the login was made", (await text("#shell-message")).includes("id_home"));
+  const asked = (await calls()).filter((c) => c.cmd === "ssh_defaults").at(-1).args;
+  check("the guest's name is sent for the match", typeof asked.guestName === "string" && asked.guestName !== "");
+  await click("#shell-close");
+
+  // The first time: the host key is new, the user trusts it, and the shell
+  // must show what the guest sends.
+  await setResponse("ssh_open", { status: "host_key_unverified", fingerprint: "SHA256:media", algorithm: "ssh-ed25519" });
+  const firstBefore = (await calls()).filter((c) => c.cmd === "ssh_open").length;
+  await click("button.shell-toggle:not([disabled])");
+  await waitUntil(() => visible("#ssh-hostkey"), "the host key prompt on the first connect");
+  check("the first connect stops at the host key prompt, with no form", !(await visible("#ssh-form")));
+  await setResponse("ssh_open", { status: "opened", id: 12, note: null });
+  await click("#ssh-trust");
+  await waitUntil(() => visible("#shell-term"), "the shell after Trust");
+  const pair = (await calls()).filter((c) => c.cmd === "ssh_open").slice(firstBefore);
+  check("each try gets its own channel, because Tauri ends a dropped one",
+    pair.length === 2 && pair[0].channels[0] !== pair[1].channels[0]);
+  await exec(`window.__CHANNELS[arguments[0]].onmessage(new Uint8Array([97,100,97,109,64,109,101,100,105,97,36,32]).buffer); return true`,
+    [pair[1].channels[0]]);
+  await waitUntil(async () => (await exec(`return shell && shell.term
+    ? shell.term.buffer.active.getLine(0).translateToString(true) : ""`)).includes("adam@media$"), "the prompt", 3000)
+    .catch(() => {});
+  check("after Trust, the guest's output reaches the terminal",
+    (await exec(`return shell.term.buffer.active.getLine(0).translateToString(true)`)).includes("adam@media$"));
+  await click("#shell-close");
+
+  await exec(`window.__FAIL.ssh_open = "the guest refused the login"; return true`);
+  await click("button.shell-toggle:not([disabled])");
+  await waitUntil(() => visible("#ssh-form"), "the form after a failed try");
+  check("a failed try shows the form, filled from ~/.ssh/config",
+    (await field("host")) === "192.168.1.10" && (await field("port")) === "2222" &&
+      (await field("user")) === "adam" && (await field("keyFile")) === "");
+  check("with the reason and where the details came from",
+    (await text("#shell-message")).includes("refused") && (await text("#shell-message")).includes('"Host Media"'));
+  await exec(`delete window.__FAIL.ssh_open; return true`);
+  await click("#shell-close");
+
+  await setResponse("ssh_defaults", {
+    sshConfig: { name: "Media", host: "192.168.1.10", user: "adam", port: 2222 },
+    saved: { host: "vm.lan", port: 2222, user: "root", keyFile: "~/.ssh/id", pinned: true, hasSecret: true },
+    addresses: ["192.168.1.50"],
+  });
+  await setResponse("ssh_open", { status: "host_key_changed", pinned: "SHA256:old", seen: "SHA256:new" });
+  await click("button.shell-toggle:not([disabled])");
+  await waitUntil(async () => (await text("#shell-message")).includes("host key changed"), "the changed key");
+  check("saved details also connect at once", (await sshCalls()).at(-1).fields.host === "vm.lan");
+  check("saved details win over the guest agent (and over ~/.ssh/config)",
+    (await field("host")) === "vm.lan" && (await field("port")) === "2222" &&
+      (await field("user")) === "root" && (await field("keyFile")) === "~/.ssh/id");
+  check("a saved password is never put in the page", (await field("secret")) === "");
+  check("a changed key offers no way to accept it",
+    !(await visible("#ssh-hostkey")) && (await text("#shell-message")).includes("SHA256:new"));
+  await click("#ssh-forget");
+  check("Forget sends the VMID only",
+    JSON.stringify((await calls()).filter((c) => c.cmd === "ssh_forget").map((c) => c.args)) ===
+      JSON.stringify([{ vmid: 100 }]));
+  await click("#shell-close");
+  check("Close from the form returns to the list", (await visible("#main")) && !(await visible("#shell")));
+  await setResponse("shell_open", { status: "opened", id: 7 });
+
+  console.log("Right-click on Shell: the default shell or SSH (F48)");
+  const rightClick = (sel) => exec(`var b=document.querySelector(arguments[0]),r=b.getBoundingClientRect();
+    b.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:r.left+5,clientY:r.top+5}));
+    return true`, [sel]);
+  const opens = async () => (await shellCalls("shell_open")).length;
+  await rightClick("button.shell-toggle:not([disabled])");
+  check("right-click shows the menu", await visible("#shell-menu"));
+  check("the menu has the two choices",
+    (await text("#shell-menu")).includes("Default shell") && (await text("#shell-menu")).includes("SSH"));
+  await exec(`document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true})); return true`);
+  check("Escape closes it", !(await visible("#shell-menu")));
+
+  let before = await opens();
+  const lookupsBefore = (await calls()).filter((c) => c.cmd === "ssh_defaults").length;
+  await rightClick("button.shell-toggle:not([disabled])");
+  await click('#shell-menu [data-how="ssh"]');
+  await waitUntil(() => visible("#ssh-form"), "the SSH form from the menu");
+  check("SSH skips the node's shell", (await opens()) === before);
+  const lookup = (await calls()).filter((c) => c.cmd === "ssh_defaults");
+  check("SSH asks for the addresses with the guest type",
+    lookup.length === lookupsBefore + 1 && ["qemu", "lxc"].includes(lookup.at(-1).args.kind) &&
+      lookup.at(-1).args.vmid === 100);
+  check("the form says SSH was chosen", (await text("#ssh-why")).includes("SSH to this guest"));
+  check("and the menu is gone", !(await visible("#shell-menu")));
+  await click("#shell-close");
+
+  before = await opens();
+  await rightClick("button.shell-toggle:not([disabled])");
+  await click('#shell-menu [data-how="default"]');
+  await waitUntil(() => visible("#shell-term"), "the default shell from the menu");
+  check("Default shell asks the node, as a click does",
+    (await opens()) === before + 1 && !(await visible("#ssh-form")));
+  await click("#shell-close");
 
   // A guest that leaves the listing takes its detail with it and says so.
   await exec(`window.__RESPONSES.list_guests =
@@ -1079,7 +1283,7 @@ async function smoke() {
   // message — check the actual invariant instead: no power_action sent.
   const noPowerAction = async () => !(await calls()).some((c) => c.cmd === "power_action");
   await click(
-    `#guests tr:nth-child(1) button:nth-of-type(2)`,
+    `#guests tr:nth-child(1) td.actions button.danger`,
   );
   await waitUntil(() => visible("#power-confirm"), "confirm panel");
   check("confirm names the guest", (await text("#power-target")) === "truenas (100)");
@@ -1089,7 +1293,7 @@ async function smoke() {
   check("still nothing sent", await noPowerAction());
 
   console.log("force stop confirmed");
-  await click(`#guests tr:nth-child(1) button:nth-of-type(2)`);
+  await click(`#guests tr:nth-child(1) td.actions button.danger`);
   await waitUntil(() => visible("#power-confirm"), "confirm panel");
   await click("#power-ok");
   await waitUntil(async () => (await calls()).some((c) => c.cmd === "power_action"), "power_action");
@@ -1109,7 +1313,7 @@ async function smoke() {
       .find(r=>r.cells[1].textContent.trim()==="${vmid}")`;
   const lightOf = async (vmid) => exec(`var l=${rowOf(vmid)}.querySelector(".light");
       return [l.className, l.title, l.getAttribute("aria-label"), l.getAttribute("role")].join("|")`);
-  const buttonsOf = async (vmid) => exec(`return [...${rowOf(vmid)}.querySelectorAll("td.actions button")]
+  const buttonsOf = async (vmid) => exec(`return [...${rowOf(vmid)}.querySelectorAll("td.actions button:not(.shell-toggle)")]
       .map(b=>b.textContent+(b.disabled?":off":":on")).join(",")`);
   const setStatus = (vmid, st) => exec(
     `window.__RESPONSES.list_guests.find(g=>g.vmid===arguments[0]).status=arguments[1]; return true`, [vmid, st]);
@@ -1133,7 +1337,7 @@ async function smoke() {
   await setStatus(100, "running");
   await click("#refresh");
   await waitUntil(async () => (await buttonsOf(100)) === "Shutdown:on,Stop:on", "100 running again");
-  await exec(`${rowOf(100)}.querySelector("td.actions button").click(); return true`);
+  await exec(`${rowOf(100)}.querySelector("td.actions button:not(.shell-toggle)").click(); return true`);
   await waitUntil(async () => (await lightOf(100)).includes("light-pending"), "shutdown pending");
   check("a shutdown in flight is titled Shutting down…", (await lightOf(100)) === "light light-pending|Shutting down…|Shutting down…|img", await lightOf(100));
   // Q37.2: the fast poll pauses with F23's rule.
@@ -1163,7 +1367,7 @@ async function smoke() {
     (await exec(`return ${rowOf(102)}.querySelector("td.status").textContent`)) === "",
   );
   // Start docker; the stubbed node still reports it stopped.
-  await exec(`${rowOf(101)}.querySelector("td.actions button").click(); return true`);
+  await exec(`${rowOf(101)}.querySelector("td.actions button:not(.shell-toggle)").click(); return true`);
   await waitUntil(
     async () => (await calls()).some((c) => c.cmd === "power_action" && c.args.vmid === 101 && c.args.action === "start"),
     "start sent",
@@ -1186,14 +1390,14 @@ async function smoke() {
   await waitUntil(async () => (await lightOf(101)).includes("light-stopped"), "docker stopped again");
   check("a later stop is red again, not amber", (await lightOf(101)).startsWith("light light-stopped"));
   // The 2-minute limit (F37 Q37.1), without waiting: move it into the past.
-  await exec(`${rowOf(103)}.querySelector("td.actions button").click(); return true`);
+  await exec(`${rowOf(103)}.querySelector("td.actions button:not(.shell-toggle)").click(); return true`);
   await waitUntil(async () => (await lightOf(103)).includes("light-pending"), "103 amber");
   await exec(`pending.get(103).until = Date.now() - 1; return true`);
   await click("#refresh");
   await waitUntil(async () => !(await lightOf(103)).includes("light-pending"), "amber expires");
   check("amber ends after its limit", (await lightOf(103)).startsWith("light light-stopped"), await lightOf(103));
   await exec(`window.__FAIL.power_action = "refused"; return true`);
-  await exec(`${rowOf(103)}.querySelector("td.actions button").click(); return true`);
+  await exec(`${rowOf(103)}.querySelector("td.actions button:not(.shell-toggle)").click(); return true`);
   await waitUntil(
     async () => (await calls()).filter((c) => c.cmd === "power_action" && c.args.vmid === 103).length === 2,
     "start refused",
@@ -1252,10 +1456,32 @@ async function smoke() {
   check("fetch error shown to the user", (await text("#status")).includes("596"));
   await exec(`delete window.__FAIL.list_guests; return true`);
 
+  console.log("a VM's Shell opens SSH, with the serial console off (F49)");
+  await exec(`vmSerialShell = false; return true`);
+  await setResponse("ssh_defaults", { saved: null, addresses: ["192.168.1.50"] });
+  await exec(`[...document.querySelectorAll("#guests tr:not(.detail)")]
+      .find(r=>r.textContent.includes("truenas")).querySelector("button.disclose").click(); return true`);
+  let serialBefore = (await calls()).filter((c) => c.cmd === "shell_open").length;
+  await click("button.shell-toggle:not([disabled])");
+  await waitUntil(() => visible("#ssh-form"), "the SSH form for a VM");
+  check("a click on a VM's Shell does not ask the node for a serial shell",
+    (await calls()).filter((c) => c.cmd === "shell_open").length === serialBefore);
+  check("the form says SSH", (await text("#ssh-why")).includes("SSH"));
+  await click("#shell-close");
+  await exec(`var b=document.querySelector("button.shell-toggle:not([disabled])"),r=b.getBoundingClientRect();
+    b.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true,clientX:r.left+5,clientY:r.top+5}));
+    return true`);
+  check("a VM's menu offers SSH only",
+    (await visible('#shell-menu [data-how="ssh"]')) && !(await visible('#shell-menu [data-how="default"]')));
+  await exec(`document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true})); return true`);
+  await exec(`vmSerialShell = true; return true`);
+  await exec(`[...document.querySelectorAll("#guests tr:not(.detail)")]
+      .find(r=>r.textContent.includes("truenas")).querySelector("button.disclose").click(); return true`);
+
   console.log("a lost session closes the shell (F28)");
   await exec(`[...document.querySelectorAll("#guests tr:not(.detail)")]
       .find(r=>r.textContent.includes("truenas")).querySelector("button.disclose").click(); return true`);
-  await click("button.shell-toggle:not([hidden])");
+  await click("button.shell-toggle:not([disabled])");
   await waitUntil(() => visible("#shell"), "the shell view");
   await emit("session-lost", "ticket rejected and re-login failed");
   await waitUntil(() => visible("#launcher"), "launcher back");

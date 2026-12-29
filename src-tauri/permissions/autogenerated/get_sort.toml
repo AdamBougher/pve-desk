@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-sort"
+description = "Enables the get_sort command without any pre-configured scope."
+commands.allow = ["get_sort"]
+
+[[permission]]
+identifier = "deny-get-sort"
+description = "Denies the get_sort command without any pre-configured scope."
+commands.deny = ["get_sort"]
